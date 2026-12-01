@@ -2,15 +2,23 @@
  *
  * Layers (bottom → top), all the same pixel size:
  *   clear : the view through wiped glass (sharp photo, contrast-adjusted)
- *   frost : the fogged glass (blurred photo + fog + grain + condensation
- *           drops), with the wipe mask punched out of it
+ *   frost : the fogged glass (blurred photo + uneven fog + grain +
+ *           condensation drops), with the wipe mask punched out of it
  *   rim   : the wet edge that forms around every wiped line
  *   beads : water left behind on the wiped glass (and by running drops)
- *   fx    : drops that are swelling or running down right now
+ *   fx    : drops that are swelling or running right now, and breath haze
+ *
+ * The wipe mask is rebuilt from a history of items, oldest first:
+ *   stroke  – one finger stroke (cached as a small bitmap)
+ *   drip    – the clear channel a running drop leaves behind
+ *   fog     – a breath over part of the glass (erases what came before it)
+ *   fogAll  – the whole window fogged over again
+ * That makes undo exact, lets each stroke age on its own clock, and lets a
+ * breath fog over old writing without touching what you write afterwards.
  *
  * Every drop is drawn as a tiny lens: it shows the scene behind it flipped
  * upside down, with a dark refracting edge, a bright caustic at the bottom
- * and a specular glint at the top — that is what makes real drops pretty.
+ * and a specular glint at the top.
  *
  * Bright-photo problem: when the photo is nearly white, the frost (whitish)
  * and the wiped glass (white photo) look the same, so writing disappears.
@@ -38,17 +46,23 @@
 
   const mk = (w, h) => {
     const c = document.createElement('canvas');
-    c.width = w; c.height = h;
+    c.width = Math.max(1, w); c.height = Math.max(1, h);
     return c;
   };
   const frostSrc = mk(1, 1);
   const xFrostSrc = frostSrc.getContext('2d');
   const mask = mk(1, 1);
   const xMask = mask.getContext('2d', { willReadFrequently: true });
+  const live = mk(1, 1);               // the stroke being drawn right now
+  const xLive = live.getContext('2d');
+  const liveTmp = mk(1, 1);
+  const xLiveTmp = liveTmp.getContext('2d');
 
   const MIN_GAP = 0.22;            // guaranteed luminance gap frost ↔ clear
   const FOG = [226, 233, 241];     // cool condensation white
-  const REFOG_SECONDS = 55;        // time for writing to fully fog over
+  const HOLD = 6;                  // seconds a stroke stays crisp…
+  const FADE = 40;                 // …then this long to fog over completely
+  const MAX_BEADS = 420;
   const TAU = Math.PI * 2;
   const R = Math.random;           // all water is truly random, every time
 
@@ -58,31 +72,46 @@
     brush: 22,
     density: 1,
     pressure: true,
-    refog: true,
+    timeFade: true,
     drips: true,
+    mode: 'finger',
     globalLum: 0.5,
     rimAlpha: 0.45,
+    clock: 0,           // advances only while "시간 흐름 반영" is on
+    seq: 0,
+    // history
+    items: [],
+    byId: new Map(),
+    history: [],
     // pen
+    pointerId: null,
     drawing: false,
+    liveId: null,
+    liveBox: null,
+    lanes: null,
     last: null,
     curW: 0,
     vel: 0,
     beadAcc: 0,
     strokePts: [],
-    lastInk: 0,
+    // breath
+    breathing: null,
+    breathPos: null,
+    hazes: [],
     // water
-    drops: [],          // running / swelling drops (fx layer)
-    pending: [],        // drops that will break loose a little later
-    beads: [],          // resting water on wiped glass
-    bigDew: [],         // large condensation drops that may roll on their own
-    beadsDirty: false,
+    drops: [],
+    pending: [],
+    beads: [],
+    bigDew: [],
+    beadsDirty: null,
     fxDirty: false,
     // render bookkeeping
     dirty: null,
-    maskBox: null,
-    breath: 0,
-    refogAcc: 0,
+    maskDirty: null,
+    fadeAcc: 0,
     wrote: false,
+    recorder: null,
+    busy: false,
   };
 
   /* ---------------- settings persistence ---------------- */
@@ -93,7 +122,7 @@
   S.brush = store.get('brush', 22);
   S.density = store.get('density', 1);
   S.pressure = store.get('pressure', true);
-  S.refog = store.get('refog', true);
+  S.timeFade = store.get('timeFade', true);
   S.drips = store.get('drips', true);
 
   /* ---------------- small utils ---------------- */
@@ -103,6 +132,14 @@
   const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
   const gauss = () => Math.sqrt(-2 * Math.log(1 - R())) * Math.cos(TAU * R());
   const logn = (median, sigma) => median * Math.exp(gauss() * sigma);
+  const box = (x0, y0, x1, y1) => ({ x0, y0, x1, y1 });
+  const grow = (b, x0, y0, x1, y1) => {
+    if (!b) return box(x0, y0, x1, y1);
+    if (x0 < b.x0) b.x0 = x0; if (y0 < b.y0) b.y0 = y0;
+    if (x1 > b.x1) b.x1 = x1; if (y1 > b.y1) b.y1 = y1;
+    return b;
+  };
+  const hits = (b, x, y, w, h) => b && b.x1 > x && b.x0 < x + w && b.y1 > y && b.y0 < y + h;
 
   function toast(msg, ms = 2600) {
     const t = $('toast');
@@ -110,6 +147,23 @@
     t.classList.add('show');
     clearTimeout(toast._t);
     toast._t = setTimeout(() => t.classList.remove('show'), ms);
+  }
+
+  // soft, low-frequency unevenness of the fog (two octaves of value noise)
+  function densityNoise(W, H) {
+    const out = mk(W, H), x = out.getContext('2d', { willReadFrequently: true });
+    x.fillStyle = '#808080'; x.fillRect(0, 0, W, H);
+    x.imageSmoothingEnabled = true;
+    x.imageSmoothingQuality = 'high';
+    for (const [gw, a] of [[5, 0.75], [13, 0.4]]) {
+      const gh = Math.max(2, Math.round((gw * H) / W)), n = mk(gw, gh), nx = n.getContext('2d');
+      const id = nx.createImageData(gw, gh);
+      for (let i = 0; i < id.data.length; i += 4) { const v = R() * 255; id.data[i] = id.data[i + 1] = id.data[i + 2] = v; id.data[i + 3] = 255; }
+      nx.putImageData(id, 0, 0);
+      x.globalAlpha = a;
+      x.drawImage(n, -W / gw / 2, -H / gh / 2, W + W / gw, H + H / gh);
+    }
+    return x.getImageData(0, 0, W, H).data;
   }
 
   function boxBlur(px, w, h, r, passes) {
@@ -287,23 +341,28 @@
     return changed;
   }
 
-  function sizeCanvases(keepMask) {
+  // keep: rescale the whole history to the new size instead of losing it
+  function sizeCanvases(keep) {
     const oldW = cClear.width, oldH = cClear.height;
     const { W, H } = S;
-    let old = null;
-    if (keepMask && mask.width > 2) { old = mk(mask.width, mask.height); old.getContext('2d').drawImage(mask, 0, 0); }
-    for (const c of [cClear, cFrost, cRim, cBeads, cFx, frostSrc, mask]) { c.width = W; c.height = H; }
-    S.drops.length = 0; S.pending.length = 0; S.fxDirty = true;
-    if (old) {
-      xMask.drawImage(old, 0, 0, W, H);
-      S.maskBox = { x0: 0, y0: 0, x1: W, y1: H };
-      const kx = W / oldW, ky = H / oldH;
-      for (const b of S.beads) { b.x *= kx; b.y *= ky; }
+    for (const c of [cClear, cFrost, cRim, cBeads, cFx, frostSrc, mask, live, liveTmp]) { c.width = W; c.height = H; }
+    S.drops.length = 0; S.pending.length = 0; S.hazes.length = 0; S.fxDirty = true;
+    if (keep && oldW > 2) {
+      const kx = W / oldW, ky = H / oldH, kr = (kx + ky) / 2;
+      const sb = (b) => b && box(b.x0 * kx, b.y0 * ky, b.x1 * kx, b.y1 * ky);
+      for (const it of S.items) {
+        it.bbox = sb(it.bbox);
+        if (it.cv) { it.bx *= kx; it.by *= ky; it.dw *= kx; it.dh *= ky; }
+        if (it.pts) for (const p of it.pts) { p.x *= kx; p.y *= ky; if (p.r) p.r *= kr; if (p.w) p.w *= kr; }
+        if (it.low) for (const p of it.low) { p.x *= kx; p.y *= ky; p.w *= kr; }
+      }
+      for (const b of S.beads) { b.x *= kx; b.y *= ky; b.r *= kr; }
     } else {
-      S.maskBox = null;
-      S.beads.length = 0;
+      S.items.length = 0; S.byId.clear(); S.history.length = 0; S.beads.length = 0;
     }
-    S.beadsDirty = true;
+    S.beadsDirty = box(0, 0, W, H);
+    S.maskDirty = box(0, 0, W, H);
+    updateUndo();
   }
 
   /* ---------------- building the glass ---------------- */
@@ -339,13 +398,20 @@
     const dens = S.density;
     let lumSum = 0;
     seed = (R() * 4294967296) >>> 0;
+    const fogNoise = densityNoise(W, H);
+    const edgeSpan = Math.min(W, H) * 0.2;
 
     for (let y = 0; y < H; y++) {
       const yN = y / H;
-      // condensation gathers a little more toward the bottom of the pane
-      const baseA = Math.min(0.9, dens * (0.27 + 0.16 * yN * yN));
+      // condensation gathers toward the bottom of the pane
+      const rowA = 0.22 + 0.15 * yN * yN;
+      const dy = Math.min(y, H - 1 - y);
       let i = y * W * 4;
       for (let x = 0; x < W; x++, i += 4) {
+        // …and toward the frame, and it is never perfectly even
+        const e = Math.min(dy, x, W - 1 - x) / edgeSpan;
+        const edge = e >= 1 ? 0 : (1 - e) * (1 - e);
+        const baseA = Math.min(0.9, dens * (rowA + 0.13 * edge + 0.12 * (fogNoise[i] / 255 - 0.5)));
         const br = bd[i] / 255, bg = bd[i + 1] / 255, bb = bd[i + 2] / 255;
         const Lb = lum(br, bg, bb);
         lumSum += Lb;
@@ -457,31 +523,123 @@
     x.restore();
   }
 
+
   /* ---------------- rendering ---------------- */
-  function markDirty(x0, y0, x1, y1) {
-    const d = S.dirty;
-    if (!d) S.dirty = { x0, y0, x1, y1 };
-    else { d.x0 = Math.min(d.x0, x0); d.y0 = Math.min(d.y0, y0); d.x1 = Math.max(d.x1, x1); d.y1 = Math.max(d.y1, y1); }
+  function markDirty(x0, y0, x1, y1) { S.dirty = grow(S.dirty, x0, y0, x1, y1); }
+  function maskDirty(x0, y0, x1, y1) { S.maskDirty = grow(S.maskDirty, x0, y0, x1, y1); }
+  function beadsDirty(x0, y0, x1, y1) { S.beadsDirty = grow(S.beadsDirty, x0, y0, x1, y1); }
+  const intRect = (b, pad) => {
+    const x = Math.max(0, Math.floor(b.x0 - pad)), y = Math.max(0, Math.floor(b.y0 - pad));
+    return [x, y, Math.min(S.W, Math.ceil(b.x1 + pad)) - x, Math.min(S.H, Math.ceil(b.y1 + pad)) - y];
+  };
+
+  // the breath profile, shared by the fog gradient and the bead fading
+  const fogG = (t) => (t >= 1 ? 0 : Math.pow(1 - t * t, 1.4));
+  function fogFill(ctx, p) {
+    const g = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, p.r);
+    for (const t of [0, 0.2, 0.4, 0.6, 0.8, 1]) g.addColorStop(t, `rgba(255,255,255,${(p.s * fogG(t)).toFixed(3)})`);
+    ctx.fillStyle = g;
+    ctx.fillRect(p.x - p.r, p.y - p.r, p.r * 2, p.r * 2);
   }
-  function growMaskBox(x0, y0, x1, y1) {
-    const m = S.maskBox;
-    if (!m) S.maskBox = { x0, y0, x1, y1 };
-    else { m.x0 = Math.min(m.x0, x0); m.y0 = Math.min(m.y0, y0); m.x1 = Math.max(m.x1, x1); m.y1 = Math.max(m.y1, y1); }
+
+  const ageAlpha = (born) => clamp(1 - (S.clock - born - HOLD) / FADE, 0, 1);
+  const alphaOf = (it) => (it.kind === 'fog' || it.kind === 'fogAll' ? 1 : ageAlpha(it.born));
+
+  function drawDripPath(ctx, it, ox, oy) {
+    const p = it.pts;
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = '#fff';
+    for (let i = 1; i < p.length; i++) {
+      ctx.lineWidth = p[i].w;
+      ctx.beginPath(); ctx.moveTo(p[i - 1].x - ox, p[i - 1].y - oy); ctx.lineTo(p[i].x - ox, p[i].y - oy); ctx.stroke();
+    }
+  }
+
+  // rebuild the wipe mask inside a region from the history
+  function composite(rg) {
+    const [x, y, w, h] = intRect(rg, 2);
+    if (w <= 0 || h <= 0) return;
+    xMask.save();
+    xMask.beginPath(); xMask.rect(x, y, w, h); xMask.clip();
+    xMask.clearRect(x, y, w, h);
+    for (const it of S.items) {
+      if (!hits(it.bbox, x, y, w, h)) continue;
+      const a = alphaOf(it);
+      if (a <= 0.002) continue;
+      if (it.kind === 'fog') {
+        xMask.globalCompositeOperation = 'destination-out';
+        xMask.globalAlpha = 1;
+        for (const p of it.pts) if (p.s > 0.004 && hits(box(p.x - p.r, p.y - p.r, p.x + p.r, p.y + p.r), x, y, w, h)) fogFill(xMask, p);
+      } else if (it.kind === 'fogAll') {
+        xMask.globalCompositeOperation = 'destination-out';
+        xMask.globalAlpha = it.s;
+        xMask.fillStyle = '#fff';
+        xMask.fillRect(x, y, w, h);
+      } else {
+        xMask.globalCompositeOperation = 'source-over';
+        xMask.globalAlpha = a;
+        if (it.cv) xMask.drawImage(it.cv, it.bx, it.by, it.dw, it.dh);
+        else drawDripPath(xMask, it, 0, 0);
+      }
+    }
+    if (S.liveBox && hits(S.liveBox, x, y, w, h)) {
+      xLiveTmp.save();
+      xLiveTmp.beginPath(); xLiveTmp.rect(x, y, w, h); xLiveTmp.clip();
+      xLiveTmp.clearRect(x, y, w, h);
+      xLiveTmp.drawImage(live, x, y, w, h, x, y, w, h);
+      drawLanes(xLiveTmp, S.strokePts, S.lanes);
+      xLiveTmp.restore();
+      xMask.globalCompositeOperation = 'source-over';
+      xMask.globalAlpha = 1;
+      xMask.drawImage(liveTmp, x, y, w, h, x, y, w, h);
+    }
+    xMask.restore();
+    markDirty(x, y, x + w, y + h);
+  }
+
+  function beadAlpha(b) {
+    let a;
+    if (b.owner != null) { const o = S.byId.get(b.owner); a = o ? alphaOf(o) : (b.owner === S.liveId ? 1 : 0); }
+    else a = ageAlpha(b.born);
+    if (a <= 0) return 0;
+    for (const it of S.items) {
+      if (it.seq <= b.seq) continue;
+      if (it.kind === 'fogAll') a *= 1 - it.s;
+      else if (it.kind === 'fog') {
+        for (const p of it.pts) {
+          const dx = b.x - p.x, dy = b.y - p.y;
+          if (dx * dx + dy * dy < p.r * p.r) a *= 1 - p.s * fogG(Math.sqrt(dx * dx + dy * dy) / p.r);
+        }
+      }
+      if (a < 0.01) return 0;
+    }
+    return a;
+  }
+
+  function drawBeads(rg) {
+    const [x, y, w, h] = intRect(rg, 6 * S.dpr);
+    if (w <= 0 || h <= 0) return;
+    xBeads.save();
+    xBeads.beginPath(); xBeads.rect(x, y, w, h); xBeads.clip();
+    xBeads.clearRect(x, y, w, h);
+    for (const b of S.beads) {
+      const m = b.r * 2;
+      if (b.x + m < x || b.x - m > x + w || b.y + m < y || b.y - m > y + h) continue;
+      const a = beadAlpha(b);
+      if (a > 0.01) drawDrop(xBeads, b, a);
+    }
+    xBeads.restore();
   }
 
   function render() {
-    if (S.beadsDirty) {
-      S.beadsDirty = false;
-      xBeads.clearRect(0, 0, S.W, S.H);
-      for (const b of S.beads) drawDrop(xBeads, b, b.a);
-    }
+    if (S.maskDirty) { const m = S.maskDirty; S.maskDirty = null; composite(m); }
+    if (S.beadsDirty) { const b = S.beadsDirty; S.beadsDirty = null; drawBeads(b); }
     const d = S.dirty;
     if (!d) return;
     S.dirty = null;
     const { W, H, dpr } = S;
     const pad = Math.ceil(14 * dpr);
-    const x = Math.max(0, Math.floor(d.x0 - pad)), y = Math.max(0, Math.floor(d.y0 - pad));
-    const w = Math.min(W, Math.ceil(d.x1 + pad)) - x, h = Math.min(H, Math.ceil(d.y1 + pad)) - y;
+    const [x, y, w, h] = intRect(d, pad);
     if (w <= 0 || h <= 0) return;
 
     // frost = frost source minus the wipe mask
@@ -492,7 +650,8 @@
     xFrost.drawImage(mask, x, y, w, h, x, y, w, h);
     xFrost.globalCompositeOperation = 'source-over';
 
-    // wet rim: a soft dark halo hugging the outside of every wiped line.
+    // wet rim: a soft dark halo hugging the outside of every wiped line,
+    // and a thin bright meniscus where the water edge catches the light.
     // Trick: draw the mask far off-canvas and let only its shadow land here.
     const ex = Math.max(0, x - pad), ey = Math.max(0, y - pad);
     const ew = Math.min(W, x + w + pad) - ex, eh = Math.min(H, y + h + pad) - ey;
@@ -505,14 +664,72 @@
     xRim.shadowBlur = 6 * dpr;
     xRim.shadowOffsetY = 1.6 * dpr;
     xRim.drawImage(mask, ex, ey, ew, eh, ex - OFF, ey, ew, eh);
-    xRim.shadowColor = 'rgba(255,255,255,0.20)';
-    xRim.shadowBlur = 1.2 * dpr;
-    xRim.shadowOffsetY = -1.1 * dpr;
+    xRim.shadowColor = `rgba(10,16,24,${(S.rimAlpha * 0.7).toFixed(3)})`;
+    xRim.shadowBlur = 1.4 * dpr;
+    xRim.shadowOffsetY = 0.6 * dpr;
+    xRim.drawImage(mask, ex, ey, ew, eh, ex - OFF, ey, ew, eh);
+    xRim.shadowColor = 'rgba(255,255,255,0.26)';
+    xRim.shadowBlur = 1 * dpr;
+    xRim.shadowOffsetY = -1.2 * dpr;
     xRim.drawImage(mask, ex, ey, ew, eh, ex - OFF, ey, ew, eh);
     xRim.shadowColor = 'transparent';
     xRim.globalCompositeOperation = 'destination-out';
     xRim.drawImage(mask, x, y, w, h, x, y, w, h);
     xRim.restore();
+  }
+
+  /* ---------------- history ---------------- */
+  function addItem(it) {
+    S.items.push(it);
+    S.items.sort((a, b) => a.seq - b.seq);
+    S.byId.set(it.id, it);
+  }
+  function maskBox() {
+    let b = null;
+    for (const it of S.items) if (it.bbox && it.kind !== 'fog' && it.kind !== 'fogAll') b = grow(b, it.bbox.x0, it.bbox.y0, it.bbox.x1, it.bbox.y1);
+    return b;
+  }
+  function updateUndo() { $('btnUndo').disabled = S.history.length === 0; }
+
+  function removeOwned(id) {
+    S.items = S.items.filter((it) => {
+      if (it.id === id || (it.kind === 'drip' && it.owner === id)) { S.byId.delete(it.id); return false; }
+      return true;
+    });
+    S.drops = S.drops.filter((d) => d.owner !== id);
+    S.pending = S.pending.filter((p) => p.owner !== id);
+    S.beads = S.beads.filter((b) => b.owner !== id);
+    S.fxDirty = true;
+  }
+
+  function undo() {
+    if (S.drawing || S.breathing || S.busy) return;
+    const id = S.history.pop();
+    if (id == null) return;
+    const it = S.byId.get(id);
+    const before = maskBox();
+    removeOwned(id);
+    const all = box(0, 0, S.W, S.H);
+    const b = it && it.kind === 'fogAll' ? all : before || all;
+    S.maskDirty = grow(S.maskDirty, b.x0, b.y0, b.x1, b.y1);
+    S.beadsDirty = all;
+    updateUndo();
+  }
+
+  // drop what has completely faded, and breaths with nothing left under them
+  function collect() {
+    let changed = false;
+    const dead = new Set();
+    for (const it of S.items) if (it.kind !== 'fog' && it.kind !== 'fogAll' && alphaOf(it) <= 0) dead.add(it.id);
+    let firstInk = Infinity;
+    for (const it of S.items) if (!dead.has(it.id) && it.kind !== 'fog' && it.kind !== 'fogAll') firstInk = Math.min(firstInk, it.seq);
+    if (S.liveId != null) firstInk = Math.min(firstInk, S.liveId);
+    for (const it of S.items) if ((it.kind === 'fog' || it.kind === 'fogAll') && it.seq < firstInk && !it.anim && it !== (S.breathing && S.breathing.item)) dead.add(it.id);
+    if (!dead.size) return;
+    S.items = S.items.filter((it) => { if (dead.has(it.id)) { S.byId.delete(it.id); changed = true; return false; } return true; });
+    S.history = S.history.filter((id) => !dead.has(id));
+    S.beads = S.beads.filter((b) => (b.owner == null ? ageAlpha(b.born) > 0 : S.byId.has(b.owner) || b.owner === S.liveId));
+    if (changed) updateUndo();
   }
 
   /* ---------------- writing ---------------- */
@@ -547,41 +764,76 @@
   }
 
   function addBead(b) {
-    b.a = b.a == null ? 1 : b.a;
+    b.seq = ++S.seq;
+    b.born = S.clock;
     S.beads.push(b);
-    if (S.beads.length > 650) S.beads.splice(0, S.beads.length - 650);
-    S.beadsDirty = true;
+    if (S.beads.length > MAX_BEADS) S.beads.splice(0, S.beads.length - MAX_BEADS);
+    beadsDirty(b.x - b.r * 3, b.y - b.r * 3, b.x + b.r * 3, b.y + b.r * 3);
+  }
+
+  /* A finger never wipes perfectly: a thin film stays behind, and the skin
+   * ridges drag faint lanes of fog along the stroke. */
+  function makeLanes() {
+    const n = 4 + ((R() * 5) | 0), lanes = [];
+    for (let i = 0; i < n; i++) lanes.push({ o: (R() - 0.5) * 0.8, a: 0.05 + R() * 0.1, w: 0.03 + R() * 0.07, ph: R() * TAU, f: 0.08 + R() * 0.12 });
+    return lanes;
+  }
+
+  // finger-ridge lanes, drawn as one continuous path along the whole stroke
+  function drawLanes(ctx, pts, lanes) {
+    if (pts.length < 2) return;
+    ctx.save();
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.strokeStyle = '#fff';
+    ctx.lineCap = 'butt';
+    ctx.lineJoin = 'round';
+    if ('filter' in ctx) ctx.filter = `blur(${(0.9 * S.dpr).toFixed(2)}px)`;
+    let wSum = 0;
+    for (const p of pts) wSum += p.w;
+    const wAvg = wSum / pts.length;
+    for (const l of lanes) {
+      ctx.globalAlpha = l.a;
+      ctx.lineWidth = Math.max(0.6 * S.dpr, l.w * wAvg);
+      ctx.beginPath();
+      for (let i = 0; i < pts.length; i++) {
+        const a = pts[Math.max(0, i - 1)], b = pts[Math.min(pts.length - 1, i + 1)];
+        const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy) || 1;
+        const o = (pts[i].w / 2) * (l.o + 0.07 * Math.sin(i * l.f + l.ph));
+        const x = pts[i].x - (dy / len) * o, y = pts[i].y + (dx / len) * o;
+        if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
   }
 
   function inkSegment(a, b, wa, wb) {
     const ra = wa / 2, rb = wb / 2;
-    xMask.save();
-    xMask.fillStyle = '#fff';
-    xMask.shadowColor = '#fff';
-    xMask.shadowBlur = Math.max(ra, rb) * 0.32;
-    xMask.beginPath();
+    const x = xLive;
+    x.save();
+    x.fillStyle = 'rgba(255,255,255,0.95)';
+    x.shadowColor = '#fff';
+    x.shadowBlur = Math.max(ra, rb) * 0.32;
     const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy);
+    const nx = len > 0.5 ? -dy / len : 0, ny = len > 0.5 ? dx / len : 1;
     if (len > 0.5) {
       // a quad between two circles of different size = tapered segment
-      const nx = -dy / len, ny = dx / len;
-      xMask.moveTo(a.x + nx * ra, a.y + ny * ra);
-      xMask.lineTo(b.x + nx * rb, b.y + ny * rb);
-      xMask.lineTo(b.x - nx * rb, b.y - ny * rb);
-      xMask.lineTo(a.x - nx * ra, a.y - ny * ra);
-      xMask.closePath();
-      xMask.fill();
-      xMask.beginPath();
+      x.beginPath();
+      x.moveTo(a.x + nx * ra, a.y + ny * ra);
+      x.lineTo(b.x + nx * rb, b.y + ny * rb);
+      x.lineTo(b.x - nx * rb, b.y - ny * rb);
+      x.lineTo(a.x - nx * ra, a.y - ny * ra);
+      x.closePath();
+      x.fill();
     }
-    xMask.arc(b.x, b.y, rb, 0, TAU);
-    xMask.fill();
-    xMask.restore();
+    x.beginPath(); x.arc(b.x, b.y, rb, 0, TAU); x.fill();
+    x.restore();
 
     const m = Math.max(wa, wb);
     const x0 = Math.min(a.x, b.x) - m, y0 = Math.min(a.y, b.y) - m;
     const x1 = Math.max(a.x, b.x) + m, y1 = Math.max(a.y, b.y) + m;
-    markDirty(x0, y0, x1, y1);
-    growMaskBox(x0, y0, x1, y1);
-    S.lastInk = performance.now();
+    S.liveBox = grow(S.liveBox, x0, y0, x1, y1);
+    maskDirty(x0, y0, x1, y1);
     S.strokePts.push({ x: b.x, y: b.y, w: wb });
 
     // the finger pushes water to the edges of the line and leaves beads
@@ -591,24 +843,104 @@
       S.beadAcc -= (11 + R() * 26) * dpr;
       const t = R(), side = R() < 0.5 ? -1 : 1;
       const px = a.x + dx * t, py = a.y + dy * t;
-      const nx = len > 0.5 ? -dy / len : 0, ny = len > 0.5 ? dx / len : 1;
       const edge = R() < 0.82;
       const off = edge ? (ra + (rb - ra) * t) * (0.62 + R() * 0.42) : (ra + (rb - ra) * t) * R() * 0.5;
       const br = clamp(logn(edge ? 0.85 : 0.6, 0.45), 0.4, 2.4) * dpr;
-      addBead({ x: px + nx * off * side, y: py + ny * off * side, r: br, sx: 0.88 + R() * 0.2, sy: 0.92 + R() * 0.2, rot: R() * TAU });
+      addBead({ x: px + nx * off * side, y: py + ny * off * side, r: br, sx: 0.88 + R() * 0.2, sy: 0.92 + R() * 0.2, rot: R() * TAU, owner: S.liveId });
     }
   }
 
+  function finishStroke() {
+    const b = S.liveBox;
+    const id = S.liveId;
+    S.drawing = false;
+    S.last = null;
+    if (!b) { S.liveId = null; return; }
+    const [x, y, w, h] = intRect(b, 2);
+    drawLanes(xLive, S.strokePts, S.lanes);
+    const cv = mk(w, h);
+    cv.getContext('2d').drawImage(live, x, y, w, h, 0, 0, w, h);
+    xLive.clearRect(x, y, w, h);
+    const low = lowPoints(S.strokePts);
+    addItem({ id, seq: id, kind: 'stroke', born: S.clock, cv, bx: x, by: y, dw: w, dh: h, bbox: box(x, y, x + w, y + h), low });
+    S.history.push(id);
+    S.liveBox = null;
+    S.liveId = null;
+    updateUndo();
+    scheduleDrips(low, id);
+    S.strokePts = [];
+  }
+
+  /* ---------------- breath ----------------
+   * Hold on the glass and the fog thickens there — over your old writing.
+   * A brighter haze blooms where you breathe and slowly settles. */
+  const breathR = () => Math.max(46 * S.dpr, brushW() * 2.4);
+
+  function breathTick(dt) {
+    const B = S.breathing;
+    if (!B || !S.breathPos) return;
+    const p = S.breathPos, base = breathR();
+    let last = B.item.pts[B.item.pts.length - 1];
+    if (!last || Math.hypot(last.x - p.x, last.y - p.y) > base * 0.3) {
+      last = { x: p.x, y: p.y, r: base * 0.75, s: 0 };
+      B.item.pts.push(last);
+    }
+    last.s = Math.min(1, last.s + dt * 0.85);
+    last.r = Math.min(base * 1.35, last.r + dt * base * 0.45);
+    B.item.bbox = grow(B.item.bbox, last.x - last.r, last.y - last.r, last.x + last.r, last.y + last.r);
+    maskDirty(last.x - last.r, last.y - last.r, last.x + last.r, last.y + last.r);
+    beadsDirty(last.x - last.r, last.y - last.r, last.x + last.r, last.y + last.r);
+    let hz = S.hazes.find((h) => h.hold && Math.hypot(h.x - p.x, h.y - p.y) < base * 0.3);
+    if (!hz) { hz = { x: p.x, y: p.y, r: base, a: 0, hold: true }; S.hazes.push(hz); }
+    hz.a = Math.min(0.5, hz.a + dt * 0.7);
+    hz.r = last.r * 1.25;
+    S.fxDirty = true;
+  }
+
+  function startBreath(p) {
+    const id = ++S.seq;
+    const item = { id, seq: id, kind: 'fog', pts: [], bbox: null };
+    addItem(item);
+    S.breathing = { item };
+    S.breathPos = p;
+  }
+  function endBreath() {
+    const B = S.breathing;
+    S.breathing = null;
+    S.breathPos = null;
+    for (const h of S.hazes) h.hold = false;
+    if (!B) return;
+    if (!B.item.pts.length || !S.byId.has(B.item.id)) { removeOwned(B.item.id); return; }
+    S.history.push(B.item.id);
+    updateUndo();
+  }
+
+  function fogAll() {
+    if (S.busy) return;
+    const id = ++S.seq;
+    addItem({ id, seq: id, kind: 'fogAll', s: 0, anim: true, bbox: box(0, 0, S.W, S.H) });
+    S.history.push(id);
+    S.drops.length = 0; S.pending.length = 0;
+    S.hazes.push({ full: true, a: 0.0, rise: true });
+    updateUndo();
+    toast('후— 창문이 다시 뿌옇게 흐려져요');
+  }
+
+  /* ---------------- pointer input ---------------- */
   function onDown(e) {
-    if (e.button > 0 || !S.img) return;
+    if (e.button > 0 || !S.img || S.pointerId != null || S.busy) return;
     e.preventDefault();
-    closeSheet();
+    closeSheets();
+    S.pointerId = e.pointerId;
     try { glass.setPointerCapture(e.pointerId); } catch { /* noop */ }
+    const p = pt(e);
+    if (S.mode === 'breath') { startBreath(p); return; }
     S.drawing = true;
+    S.liveId = ++S.seq;
+    S.lanes = makeLanes();
     S.vel = 0;
     S.strokePts = [];
     S.beadAcc = -R() * 10 * S.dpr;
-    const p = pt(e);
     S.last = null;
     S.curW = targetWidth(e, p) * (S.pressure ? 1.08 : 1); // touching down spreads a touch wider
     S.last = p;
@@ -616,8 +948,10 @@
     if (!S.wrote) { S.wrote = true; $('subtitle').classList.add('gone'); }
   }
   function onMove(e) {
-    if (!S.drawing) return;
+    if (e.pointerId !== S.pointerId) return;
     e.preventDefault();
+    if (S.breathing) { S.breathPos = pt(e); return; }
+    if (!S.drawing) return;
     const evs = (e.getCoalescedEvents && e.getCoalescedEvents()) || [];
     const list = evs.length ? evs : [e];
     for (const ev of list) {
@@ -630,12 +964,11 @@
       S.last = p;
     }
   }
-  function onUp() {
-    if (!S.drawing) return;
-    S.drawing = false;
-    S.last = null;
-    scheduleDrips(S.strokePts);
-    S.strokePts = [];
+  function onUp(e) {
+    if (e && e.pointerId !== S.pointerId) return;
+    S.pointerId = null;
+    if (S.breathing) endBreath();
+    if (S.drawing) finishStroke();
   }
 
   glass.addEventListener('pointerdown', onDown);
@@ -653,41 +986,47 @@
    * coming to rest as a round bead. */
   const rCrit = () => 2.5 * S.dpr;
 
-  function scheduleDrips(pts) {
-    if (!S.drips || pts.length < 1) return;
+  function lowPoints(pts) {
     const cands = [];
     const win = 8;
     for (let i = 0; i < pts.length; i++) {
       const p = pts[i];
       let low = true;
       for (let j = Math.max(0, i - win); j <= Math.min(pts.length - 1, i + win); j++) if (pts[j].y > p.y) { low = false; break; }
-      if (low && !cands.some((c) => Math.hypot(c.x - p.x, c.y - p.y) < p.w * 2)) cands.push(p);
+      if (low && !cands.some((c) => Math.hypot(c.x - p.x, c.y - p.y) < p.w * 2)) cands.push({ x: p.x, y: p.y, w: p.w });
     }
-    for (let i = cands.length - 1; i > 0; i--) { const j = (R() * (i + 1)) | 0; [cands[i], cands[j]] = [cands[j], cands[i]]; }
-    const odds = [0.45, 0.18, 0.06];
-    const now = performance.now();
-    cands.slice(0, 3).forEach((p, i) => {
-      if (R() > odds[i]) return;
-      S.pending.push({
-        x: p.x + (R() - 0.5) * p.w * 0.3,
-        y: p.y + p.w * (0.36 + R() * 0.08),
-        r: Math.max(rCrit() * 1.35, p.w * (0.19 + R() * 0.1)),
-        at: now + 700 + R() * R() * 7000,
-      });
-    });
+    return cands;
   }
 
-  function startDrop(x, y, r, swell) {
+  function scheduleDrips(cands, owner) {
+    if (!S.drips || !cands.length) return;
+    const c = cands.slice();
+    for (let i = c.length - 1; i > 0; i--) { const j = (R() * (i + 1)) | 0; [c[i], c[j]] = [c[j], c[i]]; }
+    const odds = [0.45, 0.18, 0.06];
+    const now = performance.now();
+    c.slice(0, 3).forEach((p, i) => {
+      if (R() > odds[i]) return;
+      S.pending.push({ ...dripSeed(p), at: now + 700 + R() * R() * 7000, owner });
+    });
+  }
+  const dripSeed = (p) => ({
+    x: p.x + (R() - 0.5) * p.w * 0.3,
+    y: p.y + p.w * (0.36 + R() * 0.08),
+    r: Math.max(rCrit() * 1.35, p.w * (0.19 + R() * 0.1)),
+  });
+
+  function startDrop(x, y, r, swell, owner, quick) {
     if (S.drops.length >= 10) return;
     S.drops.push({
-      x, y, r,
-      swell: swell ? 0 : 1, swellT: 0.6 + R() * 1.4,
+      x, y, r, owner,
+      swell: swell ? 0 : 1, swellT: quick ? 0.35 : 0.6 + R() * 1.4,
       v: 0, dir: (R() - 0.5) * 0.3,
       stuck: swell ? 0 : 0.3 + R() * 0.6,
       loss: 0.018 * (0.6 + R() * 0.8),
       gain: 0.008 * (0.5 + R() * 0.7),
       beadAt: (8 + R() * 30) * S.dpr,
       tail: 0, sx: 1, sy: 1,
+      item: null,
     });
   }
 
@@ -696,34 +1035,37 @@
     return xMask.getImageData(x | 0, y | 0, 1, 1).data[3];
   }
 
+  function bakeDrip(it) {
+    if (!it || it.pts.length < 2) { if (it) removeItemOnly(it); return; }
+    const [x, y, w, h] = intRect(it.bbox, 2);
+    const cv = mk(w, h);
+    drawDripPath(cv.getContext('2d'), it, x, y);
+    Object.assign(it, { cv, bx: x, by: y, dw: w, dh: h });
+  }
+  function removeItemOnly(it) { S.items = S.items.filter((i) => i !== it); S.byId.delete(it.id); }
+
   function updateDrops(dt, now) {
-    // drops waiting to break loose
     for (let i = S.pending.length - 1; i >= 0; i--) {
       const p = S.pending[i];
-      if (now >= p.at) { S.pending.splice(i, 1); startDrop(p.x, p.y, p.r, true); }
+      if (now >= p.at) { S.pending.splice(i, 1); startDrop(p.x, p.y, p.r, true, p.owner); }
     }
     // now and then, a heavy condensation drop rolls on its own
     if (S.bigDew.length && R() < dt / 28) {
       const k = (R() * S.bigDew.length) | 0, d = S.bigDew[k];
       S.bigDew.splice(k, 1);
-      if (d.y < S.H * 0.92) startDrop(d.x, d.y, d.r * 1.15, false);
+      if (d.y < S.H * 0.92) startDrop(d.x, d.y, d.r * 1.15, false, null);
     }
 
     const drops = S.drops;
-    if (!drops.length && !S.fxDirty) return;
-    xFx.clearRect(0, 0, S.W, S.H);
-    S.fxDirty = drops.length > 0;
     const { dpr, H } = S, rc = rCrit();
 
     for (let i = drops.length - 1; i >= 0; i--) {
       const d = drops[i];
-
-      if (d.swell < 1) {
-        // the bead fattens before it lets go
-        d.swell = Math.min(1, d.swell + dt / d.swellT);
-        const e = 1 - Math.pow(1 - d.swell, 3);
-        drawDrop(xFx, { x: d.x, y: d.y, r: d.r * (0.35 + 0.65 * e), sy: 1 + 0.08 * e });
-        continue;
+      if (d.swell < 1) { d.swell = Math.min(1, d.swell + dt / d.swellT); continue; }
+      if (!d.item) {
+        const id = ++S.seq;
+        d.item = { id, seq: id, kind: 'drip', owner: d.owner, born: S.clock, pts: [], bbox: null };
+        addItem(d.item);
       }
 
       const drive = Math.max(0, d.r / rc - 1);
@@ -746,19 +1088,12 @@
         const ox = d.x, oy = d.y;
         d.x += dx; d.y += dy;
         // the clear channel it leaves behind (a little narrower than the drop)
-        const tw = d.r * (0.7 + R() * 0.3);
-        xMask.save();
-        xMask.strokeStyle = '#fff';
-        xMask.lineCap = 'round';
-        xMask.lineWidth = tw;
-        xMask.shadowColor = '#fff';
-        xMask.shadowBlur = tw * 0.2;
-        xMask.beginPath(); xMask.moveTo(ox, oy - d.r * 0.2); xMask.lineTo(d.x, d.y - d.r * 0.2); xMask.stroke();
-        xMask.restore();
+        const it = d.item, tw = d.r * (0.7 + R() * 0.3);
+        if (!it.pts.length) it.pts.push({ x: ox, y: oy - d.r * 0.2, w: tw });
+        it.pts.push({ x: d.x, y: d.y - d.r * 0.2, w: tw });
         const m = d.r * 2.5;
-        markDirty(Math.min(ox, d.x) - m, oy - m, Math.max(ox, d.x) + m, d.y + m);
-        growMaskBox(Math.min(ox, d.x) - m, oy - m, Math.max(ox, d.x) + m, d.y + m);
-        S.lastInk = Math.max(S.lastInk, now - 1500);
+        it.bbox = grow(it.bbox, Math.min(ox, d.x) - m, oy - m, Math.max(ox, d.x) + m, d.y + m);
+        maskDirty(Math.min(ox, d.x) - m, oy - m, Math.max(ox, d.x) + m, d.y + m);
 
         // sweeps up condensation over frost, wets the glass as it goes
         const fog = 1 - maskAlphaAt(d.x, d.y + d.r * 1.2) / 255;
@@ -770,7 +1105,7 @@
         if (d.beadAt <= 0) {
           d.beadAt = (6 + R() * 34) * dpr;
           const br = clamp(d.r * (0.16 + R() * 0.22), 0.5 * dpr, 2.6 * dpr);
-          addBead({ x: d.x + (R() - 0.5) * d.r * 0.6, y: d.y - d.r * (1.3 + R() * 0.6), r: br, sx: 0.9 + R() * 0.2, sy: 0.95 + R() * 0.2 });
+          addBead({ x: d.x + (R() - 0.5) * d.r * 0.6, y: d.y - d.r * (1.3 + R() * 0.6), r: br, sx: 0.9 + R() * 0.2, sy: 0.95 + R() * 0.2, owner: d.owner });
           d.r = Math.cbrt(Math.max(0, d.r ** 3 - br ** 3));
         }
         // runs into resting beads and swallows them
@@ -779,9 +1114,9 @@
           if (b.y < d.y - d.r * 0.2) continue;
           const ddx = b.x - d.x, ddy = b.y - d.y;
           if (ddx * ddx + ddy * ddy < (d.r + b.r * 0.6) ** 2) {
-            d.r = Math.min(10 * dpr, Math.cbrt(d.r ** 3 + b.r ** 3 * b.a));
+            d.r = Math.min(10 * dpr, Math.cbrt(d.r ** 3 + b.r ** 3 * 0.9));
             S.beads.splice(k, 1);
-            S.beadsDirty = true;
+            beadsDirty(b.x - b.r * 3, b.y - b.r * 3, b.x + b.r * 3, b.y + b.r * 3);
           }
         }
       }
@@ -793,44 +1128,35 @@
 
       if (d.r < rc * 0.92 || d.y > H + d.r * 3) {
         drops.splice(i, 1);
-        if (d.y < H) addBead({ x: d.x, y: d.y, r: Math.max(d.r, 1.6 * dpr), sx: 1, sy: 1.06 });
+        bakeDrip(d.item);
+        if (d.y < H) addBead({ x: d.x, y: d.y, r: Math.max(d.r, 1.6 * dpr), sx: 1, sy: 1.06, owner: d.owner });
+      }
+    }
+  }
+
+  function drawFx() {
+    if (!S.drops.length && !S.hazes.length && !S.fxDirty) return;
+    xFx.clearRect(0, 0, S.W, S.H);
+    S.fxDirty = S.drops.length > 0 || S.hazes.length > 0;
+    for (const h of S.hazes) {
+      if (h.full) {
+        xFx.fillStyle = `rgba(${FOG[0]},${FOG[1]},${FOG[2]},${h.a.toFixed(3)})`;
+        xFx.fillRect(0, 0, S.W, S.H);
         continue;
       }
-      drawDrop(xFx, d);
+      const g = xFx.createRadialGradient(h.x, h.y, 0, h.x, h.y, h.r);
+      g.addColorStop(0, `rgba(${FOG[0]},${FOG[1]},${FOG[2]},${h.a.toFixed(3)})`);
+      g.addColorStop(0.55, `rgba(${FOG[0]},${FOG[1]},${FOG[2]},${(h.a * 0.55).toFixed(3)})`);
+      g.addColorStop(1, `rgba(${FOG[0]},${FOG[1]},${FOG[2]},0)`);
+      xFx.fillStyle = g;
+      xFx.fillRect(h.x - h.r, h.y - h.r, h.r * 2, h.r * 2);
     }
-  }
-
-  /* ---------------- fogging back over ---------------- */
-  function fadeMask(step) {
-    const m = S.maskBox;
-    if (!m) return;
-    const { W, H } = S;
-    const x = Math.max(0, Math.floor(m.x0)), y = Math.max(0, Math.floor(m.y0));
-    const w = Math.min(W, Math.ceil(m.x1)) - x, h = Math.min(H, Math.ceil(m.y1)) - y;
-    if (w <= 0 || h <= 0) { S.maskBox = null; return; }
-    const img = xMask.getImageData(x, y, w, h);
-    const p = img.data;
-    let any = false;
-    for (let i = 3; i < p.length; i += 4) {
-      const a = p[i];
-      if (a) { p[i] = a > step ? a - step : 0; any = true; }
+    for (const d of S.drops) {
+      if (d.swell < 1) {
+        const e = 1 - Math.pow(1 - d.swell, 3);
+        drawDrop(xFx, { x: d.x, y: d.y, r: d.r * (0.35 + 0.65 * e), sy: 1 + 0.08 * e });
+      } else drawDrop(xFx, d);
     }
-    xMask.putImageData(img, x, y);
-    markDirty(x, y, x + w, y + h);
-    // beads evaporate at the same pace
-    const da = step / 255;
-    for (let k = S.beads.length - 1; k >= 0; k--) { const b = S.beads[k]; b.a -= da; if (b.a <= 0) S.beads.splice(k, 1); }
-    S.beadsDirty = true;
-    if (!any) { S.maskBox = null; S.beads.length = 0; }
-  }
-
-  function breathe() {
-    if (!S.maskBox && !S.drops.length && !S.beads.length) { toast('후— 창문이 뿌옇게 흐려졌어요'); return; }
-    S.breath = 1;
-    S.drops.length = 0;
-    S.pending.length = 0;
-    S.fxDirty = true;
-    toast('후—');
   }
 
   /* ---------------- main loop ---------------- */
@@ -838,24 +1164,48 @@
   function frame(now) {
     const dt = Math.min(0.05, (now - prev) / 1000);
     prev = now;
+    if (S.timeFade) S.clock += dt;
 
-    if (S.drips) updateDrops(dt, now);
-    else if (S.drops.length || S.pending.length || S.fxDirty) {
-      S.drops.length = 0; S.pending.length = 0; xFx.clearRect(0, 0, S.W, S.H); S.fxDirty = false;
+    if (S.drips || S.recorder) updateDrops(dt, now);
+    else if (S.drops.length || S.pending.length) {
+      for (const d of S.drops) bakeDrip(d.item);
+      S.drops.length = 0; S.pending.length = 0; S.fxDirty = true;
     }
 
-    if (S.breath > 0) {
-      fadeMask(26);
-      if (!S.maskBox) S.breath = 0;
-    } else if (S.refog && S.maskBox && !S.drawing && now - S.lastInk > 2500) {
-      S.refogAcc += dt;
-      if (S.refogAcc >= 0.4) {
-        fadeMask(Math.max(1, Math.round((255 / REFOG_SECONDS) * S.refogAcc)));
-        S.refogAcc = 0;
+    breathTick(dt);
+
+    // breath haze settles; "fog all" animates in
+    for (let i = S.hazes.length - 1; i >= 0; i--) {
+      const h = S.hazes[i];
+      if (h.full) {
+        if (h.rise) { h.a += dt * 1.1; if (h.a >= 0.55) h.rise = false; }
+        else h.a -= dt * 0.35;
+      } else if (!h.hold) h.a -= dt * 0.22;
+      if (h.a <= 0 && !h.rise) S.hazes.splice(i, 1);
+    }
+    for (const it of S.items) {
+      if (it.kind === 'fogAll' && it.anim) {
+        it.s = Math.min(1, it.s + dt * 1.2);
+        if (it.s >= 1) it.anim = false;
+        S.maskDirty = box(0, 0, S.W, S.H);
+        S.beadsDirty = box(0, 0, S.W, S.H);
       }
     }
 
+    // ageing: old writing slowly fogs over
+    S.fadeAcc += dt;
+    if (S.fadeAcc >= 0.5) {
+      S.fadeAcc = 0;
+      if (S.timeFade && S.items.some((it) => it.born != null && S.clock - it.born > HOLD)) {
+        const b = maskBox();
+        if (b) { maskDirty(b.x0, b.y0, b.x1, b.y1); beadsDirty(b.x0, b.y0, b.x1, b.y1); }
+        collect();
+      } else if (!S.timeFade) collect();
+    }
+
+    drawFx();
     render();
+    if (S.recorder) captureFrame(now);
     requestAnimationFrame(frame);
   }
 
@@ -950,10 +1300,12 @@
     return c;
   }
 
+
   /* ---------------- image in ---------------- */
   function setImage(img, announce) {
     S.img = img;
     cFrost.classList.remove('on');
+    if (S.drawing) finishStroke();
     layout();
     sizeCanvases(false);
     buildGlass();
@@ -988,50 +1340,175 @@
   });
 
   /* ---------------- save ---------------- */
-  $('btnSave').addEventListener('click', () => {
+  const stamp = () => {
+    const d = new Date(), p2 = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}`;
+  };
+  function download(blob, name) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 8000);
+  }
+  function flatten(ctx, w, h) {
+    ctx.imageSmoothingQuality = 'high';
+    for (const c of [cClear, cFrost, cRim, cBeads, cFx]) ctx.drawImage(c, 0, 0, w, h);
+  }
+
+  function savePng() {
     if (!S.img) return;
-    const out = mk(S.W, S.H), x = out.getContext('2d');
-    for (const c of [cClear, cFrost, cRim, cBeads, cFx]) x.drawImage(c, 0, 0);
+    const out = mk(S.W, S.H);
+    flatten(out.getContext('2d'), S.W, S.H);
     out.toBlob(async (blob) => {
       if (!blob) { toast('저장하지 못했어요'); return; }
-      const d = new Date();
-      const p2 = (n) => String(n).padStart(2, '0');
-      const name = `seorichang-${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}.png`;
+      const name = `seorichang-${stamp()}.png`;
       const file = new File([blob], name, { type: 'image/png' });
-      const touch = matchMedia('(pointer: coarse)').matches;
-      if (touch && navigator.canShare && navigator.canShare({ files: [file] })) {
+      if (matchMedia('(pointer: coarse)').matches && navigator.canShare && navigator.canShare({ files: [file] })) {
         try { await navigator.share({ files: [file], title: '서리창' }); return; }
         catch (err) { if (err && err.name === 'AbortError') return; }
       }
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = name;
-      document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+      download(blob, name);
       toast('창문 한 장을 간직했어요');
     }, 'image/png');
+  }
+
+  /* GIF: set a few drops loose, film the window for 4 s, encode, download. */
+  const GIF_SECONDS = 4, GIF_FPS = 12.5, GIF_MAX_W = 480;
+  const rec = $('rec'), recText = $('recText');
+
+  function kickDrips() {
+    const strokes = S.items.filter((it) => it.kind === 'stroke' && alphaOf(it) > 0.35 && it.low && it.low.length);
+    const seeds = [];
+    for (const it of strokes) for (const p of it.low) seeds.push({ p, owner: it.id });
+    for (let i = seeds.length - 1; i > 0; i--) { const j = (R() * (i + 1)) | 0; [seeds[i], seeds[j]] = [seeds[j], seeds[i]]; }
+    let n = 0;
+    for (const s of seeds.slice(0, 3)) {
+      const d = dripSeed(s.p);
+      startDrop(d.x, d.y, d.r * 1.15, true, s.owner, true);
+      n++;
+    }
+    // nothing written yet: let some of the condensation roll instead
+    for (let k = n; k < 2 && S.bigDew.length; k++) {
+      const i = (R() * S.bigDew.length) | 0, d = S.bigDew.splice(i, 1)[0];
+      startDrop(d.x, d.y, Math.max(d.r * 1.3, rCrit() * 1.8), false, null);
+      S.drops[S.drops.length - 1] && (S.drops[S.drops.length - 1].stuck = 0.1);
+    }
+    if (!S.drops.length) {
+      // no condensation left either: a drop runs from the top
+      startDrop(S.W * (0.3 + R() * 0.4), S.H * 0.12, rCrit() * 2.2, true, null, true);
+    }
+  }
+
+  function saveGif() {
+    if (!S.img || S.busy) return;
+    if (S.drawing) finishStroke();
+    S.busy = true;
+    $('saveGif').disabled = true;
+    kickDrips();
+    const w = Math.min(GIF_MAX_W, Math.round(S.W / S.dpr));
+    const h = Math.round((S.H / S.W) * w);
+    const cv = mk(w, h);
+    S.recorder = {
+      w, h, cv, ctx: cv.getContext('2d', { willReadFrequently: true }),
+      frames: [], next: 0, start: performance.now(),
+    };
+    rec.hidden = false;
+    recText.textContent = '물방울을 담는 중';
+  }
+
+  function captureFrame(now) {
+    const r = S.recorder;
+    if (now < r.next) return;
+    r.next = now + 1000 / GIF_FPS;
+    r.ctx.clearRect(0, 0, r.w, r.h);
+    flatten(r.ctx, r.w, r.h);
+    r.frames.push(r.ctx.getImageData(0, 0, r.w, r.h).data);
+    const left = Math.ceil(GIF_SECONDS - (now - r.start) / 1000);
+    recText.textContent = `물방울을 담는 중 · ${Math.max(1, left)}`;
+    if (r.frames.length >= GIF_SECONDS * GIF_FPS) { S.recorder = null; encodeGif(r); }
+  }
+
+  async function encodeGif(r) {
+    recText.textContent = 'GIF로 만드는 중…';
+    try {
+      const { GIFEncoder, quantize, applyPalette } = await import('./vendor/gifenc.esm.js');
+      // one shared palette from a few frames, so colors don't flicker
+      const picks = [0, r.frames.length >> 1, r.frames.length - 1].map((i) => r.frames[i]);
+      const sample = new Uint8ClampedArray(picks.reduce((s, f) => s + f.length, 0));
+      let o = 0;
+      for (const f of picks) { sample.set(f, o); o += f.length; }
+      const palette = quantize(sample, 256);
+      const gif = GIFEncoder();
+      const delay = Math.round(1000 / GIF_FPS);
+      for (let i = 0; i < r.frames.length; i++) {
+        const index = applyPalette(r.frames[i], palette);
+        gif.writeFrame(index, r.w, r.h, { palette: i === 0 ? palette : undefined, delay });
+        if (i % 6 === 5) {
+          recText.textContent = `GIF로 만드는 중… ${Math.round(((i + 1) / r.frames.length) * 100)}%`;
+          await new Promise((res) => setTimeout(res, 0));
+        }
+      }
+      gif.finish();
+      download(new Blob([gif.bytes()], { type: 'image/gif' }), `seorichang-${stamp()}.gif`);
+      toast('물방울 흐르는 GIF를 저장했어요');
+    } catch (err) {
+      console.error(err);
+      toast('GIF를 만들지 못했어요');
+    } finally {
+      rec.hidden = true;
+      S.busy = false;
+      $('saveGif').disabled = false;
+    }
+  }
+
+  /* ---------------- tools ---------------- */
+  function setMode(m) {
+    S.mode = m;
+    $('modeFinger').setAttribute('aria-pressed', String(m === 'finger'));
+    $('modeBreath').setAttribute('aria-pressed', String(m === 'breath'));
+    glass.classList.toggle('breath', m === 'breath');
+  }
+  $('modeFinger').addEventListener('click', () => setMode('finger'));
+  $('modeBreath').addEventListener('click', () => {
+    if (S.mode !== 'breath') toast('글씨 위를 꾹 누르거나 문지르면 입김에 흐려져요', 3000);
+    setMode('breath');
+  });
+  $('btnUndo').addEventListener('click', undo);
+  document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); }
   });
 
-  $('btnBreath').addEventListener('click', breathe);
-
-  /* ---------------- settings sheet ---------------- */
-  const sheet = $('sheet'), btnSet = $('btnSettings');
-  function closeSheet() { if (!sheet.hidden) { sheet.hidden = true; btnSet.setAttribute('aria-expanded', 'false'); } }
-  btnSet.addEventListener('click', (e) => {
-    e.stopPropagation();
-    sheet.hidden = !sheet.hidden;
-    btnSet.setAttribute('aria-expanded', String(!sheet.hidden));
+  /* ---------------- sheets ---------------- */
+  const sheets = [[$('sheet'), $('btnSettings')], [$('saveSheet'), $('btnSave')]];
+  function closeSheets() {
+    for (const [s, b] of sheets) if (!s.hidden) { s.hidden = true; b.setAttribute('aria-expanded', 'false'); }
+  }
+  for (const [s, b] of sheets) {
+    b.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const open = s.hidden;
+      closeSheets();
+      s.hidden = !open;
+      b.setAttribute('aria-expanded', String(open));
+    });
+  }
+  document.addEventListener('pointerdown', (e) => {
+    if (!sheets.some(([s, b]) => s.contains(e.target) || b.contains(e.target))) closeSheets();
   });
-  document.addEventListener('pointerdown', (e) => { if (!sheet.contains(e.target) && !btnSet.contains(e.target)) closeSheet(); });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSheet(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSheets(); });
+  $('savePng').addEventListener('click', () => { closeSheets(); savePng(); });
+  $('saveGif').addEventListener('click', () => { closeSheets(); saveGif(); });
+  $('fogAll').addEventListener('click', () => { closeSheets(); fogAll(); });
 
-  const iBrush = $('brush'), iDens = $('density'), iPress = $('pressure'), iRefog = $('refog'), iDrips = $('drips');
+  /* ---------------- settings ---------------- */
+  const iBrush = $('brush'), iDens = $('density'), iPress = $('pressure'), iTime = $('timeFade'), iDrips = $('drips');
   iBrush.value = S.brush; iDens.value = Math.round(S.density * 100);
-  iPress.checked = S.pressure; iRefog.checked = S.refog; iDrips.checked = S.drips;
+  iPress.checked = S.pressure; iTime.checked = S.timeFade; iDrips.checked = S.drips;
   const ring = $('brushRing');
   let ringT;
   const showRing = () => {
-    const px = brushW() / S.dpr; // css px on screen
+    const px = (S.mode === 'breath' ? breathR() * 2 : brushW()) / S.dpr; // css px on screen
     ring.style.width = ring.style.height = px.toFixed(1) + 'px';
     ring.classList.add('on');
     clearTimeout(ringT);
@@ -1044,11 +1521,14 @@
     clearTimeout(densT); densT = setTimeout(() => { buildGlass(); }, 120);
   });
   iPress.addEventListener('change', () => { S.pressure = iPress.checked; store.set('pressure', S.pressure); });
-  iRefog.addEventListener('change', () => { S.refog = iRefog.checked; store.set('refog', S.refog); });
+  iTime.addEventListener('change', () => {
+    S.timeFade = iTime.checked; store.set('timeFade', S.timeFade);
+    toast(S.timeFade ? '이제 오래된 글씨부터 천천히 옅어져요' : '시간이 멈췄어요. 글씨가 그대로 남아요');
+  });
   iDrips.addEventListener('change', () => { S.drips = iDrips.checked; store.set('drips', S.drips); });
-  document.querySelectorAll('.chip').forEach((b) => b.addEventListener('click', () => {
+  document.querySelectorAll('.chip[data-scene]').forEach((b) => b.addEventListener('click', () => {
     setImage(b.dataset.scene === 'snow' ? sceneSnow() : sceneNight(), true);
-    closeSheet();
+    closeSheets();
   }));
 
   /* ---------------- resize ---------------- */
@@ -1056,7 +1536,9 @@
   new ResizeObserver(() => {
     clearTimeout(rzT);
     rzT = setTimeout(() => {
-      if (!S.img) return;
+      if (!S.img || S.busy) return;
+      if (S.drawing) finishStroke();
+      if (S.breathing) endBreath();
       if (layout()) { sizeCanvases(true); buildGlass(); render(); }
     }, 180);
   }).observe(glass);
@@ -1070,5 +1552,5 @@
   }
 
   // test hook (harmless in production)
-  window.__seori = { S, loadImage: (img) => setImage(img, true), sceneSnow, sceneNight };
+  window.__seori = { S, loadImage: (img) => setImage(img, true), sceneSnow, sceneNight, undo, fogAll, saveGif };
 })();
