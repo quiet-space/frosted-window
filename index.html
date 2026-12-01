@@ -33,9 +33,16 @@
         <canvas id="beads" aria-hidden="true"></canvas>
         <canvas id="fx" aria-hidden="true"></canvas>
         <div class="sheen" aria-hidden="true"></div>
+        <div class="brush-ring" id="brushRing" aria-hidden="true"></div>
         <div class="drop-hint" id="dropHint">여기에 사진을 놓아주세요</div>
       </div>
     </section>
+
+    <div class="thickness">
+      <span class="tdot tdot-s" aria-hidden="true"></span>
+      <input type="range" id="brush" min="6" max="64" value="22" aria-label="선 굵기" />
+      <span class="tdot tdot-l" aria-hidden="true"></span>
+    </div>
 
     <nav class="dock" aria-label="도구">
       <button class="tool" id="btnPhoto" type="button">
@@ -58,10 +65,6 @@
 
     <div class="sheet" id="sheet" hidden>
       <div class="sheet-inner">
-        <label class="row">
-          <span>손끝 굵기</span>
-          <input type="range" id="brush" min="10" max="60" value="22" />
-        </label>
         <label class="row">
           <span>서리 농도</span>
           <input type="range" id="density" min="40" max="160" value="100" />

@@ -205,7 +205,7 @@
     }
   }
 
-  function drawDrop(ctx, d, alpha = 1) {
+  function drawDrop(ctx, d, alpha = 1, soft = false) {
     const { x, y, r } = d;
     const dpr = S.dpr;
     if (r < 1.5 * dpr) {
@@ -248,8 +248,8 @@
     let g = ctx.createRadialGradient(x, y - ry * 0.12, 0, x, y - ry * 0.12, big * 1.08);
     g.addColorStop(0, 'rgba(255,255,255,0.06)');
     g.addColorStop(0.55, 'rgba(255,255,255,0)');
-    g.addColorStop(0.78, 'rgba(4,10,18,0.12)');
-    g.addColorStop(1, 'rgba(4,10,18,0.42)');
+    g.addColorStop(0.78, `rgba(4,10,18,${soft ? 0.07 : 0.12})`);
+    g.addColorStop(1, `rgba(4,10,18,${soft ? 0.26 : 0.42})`);
     ctx.fillStyle = g;
     ctx.fillRect(x - bw, y - ry - tail - big, bw * 2, bh + big * 2);
     // caustic: light focused through the drop pools at the bottom
@@ -263,8 +263,8 @@
     // specular glint (light from above, a little left)
     const hx = x - rx * 0.32, hy = y - ry * 0.42, hr = Math.max(0.7 * dpr, big * 0.26);
     g = ctx.createRadialGradient(hx, hy, 0, hx, hy, hr);
-    g.addColorStop(0, 'rgba(255,255,255,0.95)');
-    g.addColorStop(0.35, 'rgba(255,255,255,0.5)');
+    g.addColorStop(0, `rgba(255,255,255,${soft ? 0.6 : 0.95})`);
+    g.addColorStop(0.35, `rgba(255,255,255,${soft ? 0.28 : 0.5})`);
     g.addColorStop(1, 'rgba(255,255,255,0)');
     ctx.fillStyle = g;
     ctx.beginPath(); ctx.ellipse(hx, hy, hr, hr * 0.72, -0.5, 0, TAU); ctx.fill();
@@ -397,12 +397,12 @@
     const area = (W * H) / (dpr * dpr);
 
     // fine mist
-    const mist = Math.round(area / 85);
+    const mist = Math.round(area / 110);
     for (let k = 0; k < mist; k++) {
-      const px = R() * W, py = R() * H, r = (0.3 + R() * R() * 0.9) * dpr;
-      x.fillStyle = `rgba(10,18,28,${(0.05 + R() * 0.07).toFixed(3)})`;
+      const px = R() * W, py = R() * H, r = (0.3 + R() * R() * 0.7) * dpr;
+      x.fillStyle = `rgba(10,18,28,${(0.03 + R() * 0.05).toFixed(3)})`;
       x.beginPath(); x.arc(px, py + r * 0.4, r, 0, TAU); x.fill();
-      x.fillStyle = `rgba(255,255,255,${(0.1 + R() * 0.16).toFixed(3)})`;
+      x.fillStyle = `rgba(255,255,255,${(0.06 + R() * 0.1).toFixed(3)})`;
       x.beginPath(); x.arc(px - r * 0.2, py - r * 0.2, r * 0.75, 0, TAU); x.fill();
     }
 
@@ -428,11 +428,11 @@
 
     S.bigDew = [];
     // big merged blobs — more of them low on the pane
-    const nBig = Math.round(area / 32000);
+    const nBig = Math.round(area / 110000);
     for (let k = 0, tries = 0; k < nBig && tries < nBig * 30; tries++) {
       const py = R() * H;
       if (R() > 0.15 + 0.85 * Math.pow(py / H, 1.4)) continue;
-      const px = R() * W, r = clamp(logn(6, 0.3), 4, 12) * dpr;
+      const px = R() * W, r = clamp(logn(3.6, 0.25), 2.6, 6) * dpr;
       if (!fits(px, py, r)) continue;
       const n = 7 + ((R() * 4) | 0), pts = [];
       for (let i = 0; i < n; i++) pts.push(0.86 + R() * 0.22);
@@ -440,14 +440,21 @@
       add(d); S.bigDew.push(d); k++;
     }
     // small & medium drops, every size in between
-    const nMed = Math.round(area / 1000);
+    const nMed = Math.round(area / 2400);
     for (let k = 0, tries = 0; k < nMed && tries < nMed * 6; tries++) {
-      const px = R() * W, py = R() * H, r = clamp(logn(1.35, 0.6), 0.7, 5.5) * dpr;
+      const px = R() * W, py = R() * H, r = clamp(logn(0.95, 0.5), 0.5, 3) * dpr;
       if (!fits(px, py, r)) continue;
       add({ x: px, y: py, r, sx: 0.9 + R() * 0.18, sy: 0.92 + R() * 0.18, rot: R() * TAU });
       k++;
     }
-    for (const d of placed) drawDrop(x, d, 0.92);
+    // drops sitting in the fog are a little out of focus and muted
+    const layer = mk(W, H), xl = layer.getContext('2d');
+    for (const d of placed) drawDrop(xl, d, 1, true);
+    x.save();
+    x.globalAlpha = 0.62;
+    if ('filter' in x) x.filter = `blur(${(0.45 * dpr).toFixed(2)}px)`;
+    x.drawImage(layer, 0, 0);
+    x.restore();
   }
 
   /* ---------------- rendering ---------------- */
@@ -581,13 +588,13 @@
     S.beadAcc += len;
     const dpr = S.dpr;
     while (S.beadAcc > 0) {
-      S.beadAcc -= (5 + R() * 16) * dpr;
+      S.beadAcc -= (11 + R() * 26) * dpr;
       const t = R(), side = R() < 0.5 ? -1 : 1;
       const px = a.x + dx * t, py = a.y + dy * t;
       const nx = len > 0.5 ? -dy / len : 0, ny = len > 0.5 ? dx / len : 1;
       const edge = R() < 0.82;
       const off = edge ? (ra + (rb - ra) * t) * (0.62 + R() * 0.42) : (ra + (rb - ra) * t) * R() * 0.5;
-      const br = clamp(logn(edge ? 1.1 : 0.7, 0.5), 0.45, 3.4) * dpr;
+      const br = clamp(logn(edge ? 0.85 : 0.6, 0.45), 0.4, 2.4) * dpr;
       addBead({ x: px + nx * off * side, y: py + ny * off * side, r: br, sx: 0.88 + R() * 0.2, sy: 0.92 + R() * 0.2, rot: R() * TAU });
     }
   }
@@ -1021,7 +1028,16 @@
   const iBrush = $('brush'), iDens = $('density'), iPress = $('pressure'), iRefog = $('refog'), iDrips = $('drips');
   iBrush.value = S.brush; iDens.value = Math.round(S.density * 100);
   iPress.checked = S.pressure; iRefog.checked = S.refog; iDrips.checked = S.drips;
-  iBrush.addEventListener('input', () => { S.brush = +iBrush.value; store.set('brush', S.brush); });
+  const ring = $('brushRing');
+  let ringT;
+  const showRing = () => {
+    const px = brushW() / S.dpr; // css px on screen
+    ring.style.width = ring.style.height = px.toFixed(1) + 'px';
+    ring.classList.add('on');
+    clearTimeout(ringT);
+    ringT = setTimeout(() => ring.classList.remove('on'), 700);
+  };
+  iBrush.addEventListener('input', () => { S.brush = +iBrush.value; store.set('brush', S.brush); showRing(); });
   let densT;
   iDens.addEventListener('input', () => {
     S.density = +iDens.value / 100; store.set('density', S.density);
