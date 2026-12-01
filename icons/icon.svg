@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1c2740"/>
+      <stop offset="0.6" stop-color="#6a4a4f"/>
+      <stop offset="1" stop-color="#17171b"/>
+    </linearGradient>
+    <filter id="soft" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="16"/></filter>
+    <clipPath id="pane"><rect x="72" y="72" width="368" height="368" rx="76"/></clipPath>
+    <mask id="wipe">
+      <rect width="512" height="512" fill="#fff"/>
+      <path d="M256 352c-40-30-104-78-104-130 0-30 22-52 50-52 24 0 42 14 54 36 12-22 30-36 54-36 28 0 50 22 50 52 0 52-64 100-104 130z" fill="none" stroke="#000" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+  <rect width="512" height="512" fill="#0e1319"/>
+  <rect x="56" y="56" width="400" height="400" rx="92" fill="#222b35"/>
+  <g clip-path="url(#pane)">
+    <rect x="72" y="72" width="368" height="368" fill="url(#sky)"/>
+    <circle cx="150" cy="330" r="30" fill="#ffb25e" opacity="0.85"/>
+    <circle cx="350" cy="300" r="22" fill="#ffd39a" opacity="0.8"/>
+    <circle cx="262" cy="372" r="16" fill="#ff6a55" opacity="0.8"/>
+    <g mask="url(#wipe)">
+      <rect x="72" y="72" width="368" height="368" fill="url(#sky)"/>
+      <g filter="url(#soft)">
+        <circle cx="150" cy="330" r="34" fill="#ffb25e" opacity="0.8"/>
+        <circle cx="350" cy="300" r="26" fill="#ffd39a" opacity="0.7"/>
+        <circle cx="262" cy="372" r="20" fill="#ff6a55" opacity="0.7"/>
+      </g>
+      <rect x="72" y="72" width="368" height="368" fill="#e2e9f1" opacity="0.5"/>
+    </g>
+  </g>
+</svg>
