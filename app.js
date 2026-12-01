@@ -2,10 +2,15 @@
  *
  * Layers (bottom → top), all the same pixel size:
  *   clear : the view through wiped glass (sharp photo, contrast-adjusted)
- *   frost : the fogged glass (blurred photo + fog + grain + dew), with the
- *           wipe mask punched out of it
+ *   frost : the fogged glass (blurred photo + fog + grain + condensation
+ *           drops), with the wipe mask punched out of it
  *   rim   : the wet edge that forms around every wiped line
- *   fx    : droplets sliding down
+ *   beads : water left behind on the wiped glass (and by running drops)
+ *   fx    : drops that are swelling or running down right now
+ *
+ * Every drop is drawn as a tiny lens: it shows the scene behind it flipped
+ * upside down, with a dark refracting edge, a bright caustic at the bottom
+ * and a specular glint at the top — that is what makes real drops pretty.
  *
  * Bright-photo problem: when the photo is nearly white, the frost (whitish)
  * and the wiped glass (white photo) look the same, so writing disappears.
@@ -24,10 +29,11 @@
   const $ = (id) => document.getElementById(id);
   const glass = $('glass');
   const win = $('window');
-  const cClear = $('clear'), cFrost = $('frost'), cRim = $('rim'), cFx = $('fx');
+  const cClear = $('clear'), cFrost = $('frost'), cRim = $('rim'), cBeads = $('beads'), cFx = $('fx');
   const xClear = cClear.getContext('2d');
   const xFrost = cFrost.getContext('2d');
   const xRim = cRim.getContext('2d');
+  const xBeads = cBeads.getContext('2d');
   const xFx = cFx.getContext('2d');
 
   const mk = (w, h) => {
@@ -43,27 +49,40 @@
   const MIN_GAP = 0.22;            // guaranteed luminance gap frost ↔ clear
   const FOG = [226, 233, 241];     // cool condensation white
   const REFOG_SECONDS = 55;        // time for writing to fully fog over
+  const TAU = Math.PI * 2;
+  const R = Math.random;           // all water is truly random, every time
 
   const S = {
     img: null,
     W: 0, H: 0, dpr: 1,
     brush: 22,
     density: 1,
+    pressure: true,
     refog: true,
     drips: true,
     globalLum: 0.5,
     rimAlpha: 0.45,
+    // pen
     drawing: false,
     last: null,
-    travel: 0,
+    curW: 0,
+    vel: 0,
+    beadAcc: 0,
+    strokePts: [],
     lastInk: 0,
-    droplets: [],
+    // water
+    drops: [],          // running / swelling drops (fx layer)
+    pending: [],        // drops that will break loose a little later
+    beads: [],          // resting water on wiped glass
+    bigDew: [],         // large condensation drops that may roll on their own
+    beadsDirty: false,
+    fxDirty: false,
+    // render bookkeeping
     dirty: null,
-    maskBox: null,      // area of the mask that may hold ink
-    breath: 0,          // >0 while the "입김" fast refog runs
+    maskBox: null,
+    breath: 0,
     refogAcc: 0,
     wrote: false,
-    fxDirty: false,
   };
 
   /* ---------------- settings persistence ---------------- */
@@ -73,6 +92,7 @@
   };
   S.brush = store.get('brush', 22);
   S.density = store.get('density', 1);
+  S.pressure = store.get('pressure', true);
   S.refog = store.get('refog', true);
   S.drips = store.get('drips', true);
 
@@ -81,6 +101,8 @@
   const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
   const lum = (r, g, b) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
   const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+  const gauss = () => Math.sqrt(-2 * Math.log(1 - R())) * Math.cos(TAU * R());
+  const logn = (median, sigma) => median * Math.exp(gauss() * sigma);
 
   function toast(msg, ms = 2600) {
     const t = $('toast');
@@ -94,7 +116,6 @@
     const tmp = new Uint8ClampedArray(px.length);
     const div = 2 * r + 1;
     for (let p = 0; p < passes; p++) {
-      // horizontal px -> tmp
       for (let y = 0; y < h; y++) {
         const row = y * w;
         let sr = 0, sg = 0, sb = 0;
@@ -110,7 +131,6 @@
           sr += px[a] - px[s]; sg += px[a + 1] - px[s + 1]; sb += px[a + 2] - px[s + 2];
         }
       }
-      // vertical tmp -> px
       for (let x = 0; x < w; x++) {
         let sr = 0, sg = 0, sb = 0;
         for (let k = -r; k <= r; k++) {
@@ -153,6 +173,107 @@
     return out;
   }
 
+  /* ---------------- water drop rendering (lens) ---------------- */
+  // d: { x, y, r, sx?, sy?, rot?, pts?, tail? }
+  function dropPath(ctx, d, scale, oy) {
+    const x = d.x, y = d.y + (oy || 0);
+    const rx = d.r * (d.sx || 1) * scale, ry = d.r * (d.sy || 1) * scale;
+    ctx.beginPath();
+    if (d.tail > 0.5) {
+      // teardrop: heavy round bottom, tapering where it came from
+      const top = y - ry - d.tail * scale;
+      ctx.moveTo(x, top);
+      ctx.bezierCurveTo(x + rx * 0.25, top + (y - top) * 0.35, x + rx, y - ry * 0.55, x + rx, y);
+      ctx.arc(x, y, rx, 0, Math.PI);
+      ctx.bezierCurveTo(x - rx, y - ry * 0.55, x - rx * 0.25, top + (y - top) * 0.35, x, top);
+    } else if (d.pts) {
+      // irregular blob (merged condensation)
+      const n = d.pts.length;
+      const P = (i) => {
+        const a = (i / n) * TAU + (d.rot || 0), k = d.pts[i % n];
+        return [x + Math.cos(a) * rx * k, y + Math.sin(a) * ry * k];
+      };
+      const m0 = P(0), m1 = P(1);
+      ctx.moveTo((m0[0] + m1[0]) / 2, (m0[1] + m1[1]) / 2);
+      for (let i = 1; i <= n; i++) {
+        const p = P(i), q = P(i + 1);
+        ctx.quadraticCurveTo(p[0], p[1], (p[0] + q[0]) / 2, (p[1] + q[1]) / 2);
+      }
+      ctx.closePath();
+    } else {
+      ctx.ellipse(x, y, rx, ry, d.rot || 0, 0, TAU);
+    }
+  }
+
+  function drawDrop(ctx, d, alpha = 1) {
+    const { x, y, r } = d;
+    const dpr = S.dpr;
+    if (r < 1.5 * dpr) {
+      // too small to see a picture inside: just a glint and a shade
+      ctx.fillStyle = `rgba(6,12,20,${(0.2 * alpha).toFixed(3)})`;
+      ctx.beginPath(); ctx.arc(x, y + r * 0.3, r, 0, TAU); ctx.fill();
+      ctx.fillStyle = `rgba(255,255,255,${(0.55 * alpha).toFixed(3)})`;
+      ctx.beginPath(); ctx.arc(x - r * 0.25, y - r * 0.3, r * 0.5, 0, TAU); ctx.fill();
+      return;
+    }
+    const rx = r * (d.sx || 1), ry = r * (d.sy || 1), tail = d.tail || 0;
+    const bw = rx * 2.3, bh = ry * 2.3 + tail, cy = y - tail / 2;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+
+    // contact shade: water darkens the glass right around it
+    ctx.fillStyle = 'rgba(6,12,20,0.10)';
+    dropPath(ctx, d, 1.1, r * 0.12);
+    ctx.fill();
+
+    dropPath(ctx, d, 1, 0);
+    ctx.save();
+    ctx.clip();
+
+    // refraction: a wide patch of the scene behind, flipped upside down
+    const W = S.W, H = S.H;
+    const sw = Math.min(W, bw * 3.2), sh = Math.min(H, bh * 3.2);
+    const sx = clamp(x - sw / 2, 0, W - sw), sy = clamp(cy - sh / 2, 0, H - sh);
+    ctx.save();
+    ctx.translate(x, cy);
+    ctx.scale(-1, -1);
+    ctx.drawImage(cClear, sx, sy, sw, sh, -bw / 2, -bh / 2, bw, bh);
+    ctx.restore();
+    // water scatters a little light, so the picture inside is never pitch dark
+    ctx.fillStyle = 'rgba(214,224,236,0.16)';
+    ctx.fillRect(x - bw, y - ry - tail - bw, bw * 2, bh + bw * 2);
+
+    const big = Math.max(rx, ry);
+    // dark refracting rim
+    let g = ctx.createRadialGradient(x, y - ry * 0.12, 0, x, y - ry * 0.12, big * 1.08);
+    g.addColorStop(0, 'rgba(255,255,255,0.06)');
+    g.addColorStop(0.55, 'rgba(255,255,255,0)');
+    g.addColorStop(0.78, 'rgba(4,10,18,0.12)');
+    g.addColorStop(1, 'rgba(4,10,18,0.42)');
+    ctx.fillStyle = g;
+    ctx.fillRect(x - bw, y - ry - tail - big, bw * 2, bh + big * 2);
+    // caustic: light focused through the drop pools at the bottom
+    g = ctx.createRadialGradient(x, y + ry * 0.62, 0, x, y + ry * 0.62, rx * 0.75);
+    g.addColorStop(0, 'rgba(255,250,240,0.34)');
+    g.addColorStop(1, 'rgba(255,250,240,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(x - rx, y, rx * 2, ry * 1.2);
+    ctx.restore(); // un-clip
+
+    // specular glint (light from above, a little left)
+    const hx = x - rx * 0.32, hy = y - ry * 0.42, hr = Math.max(0.7 * dpr, big * 0.26);
+    g = ctx.createRadialGradient(hx, hy, 0, hx, hy, hr);
+    g.addColorStop(0, 'rgba(255,255,255,0.95)');
+    g.addColorStop(0.35, 'rgba(255,255,255,0.5)');
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.ellipse(hx, hy, hr, hr * 0.72, -0.5, 0, TAU); ctx.fill();
+    // faint secondary glint, bottom right
+    ctx.fillStyle = 'rgba(255,255,255,0.22)';
+    ctx.beginPath(); ctx.arc(x + rx * 0.4, y + ry * 0.45, Math.max(0.5 * dpr, big * 0.1), 0, TAU); ctx.fill();
+    ctx.restore();
+  }
+
   /* ---------------- sizing ---------------- */
   function layout() {
     const r = glass.getBoundingClientRect();
@@ -167,16 +288,22 @@
   }
 
   function sizeCanvases(keepMask) {
+    const oldW = cClear.width, oldH = cClear.height;
     const { W, H } = S;
     let old = null;
     if (keepMask && mask.width > 2) { old = mk(mask.width, mask.height); old.getContext('2d').drawImage(mask, 0, 0); }
-    for (const c of [cClear, cFrost, cRim, cFx, frostSrc, mask]) { c.width = W; c.height = H; }
+    for (const c of [cClear, cFrost, cRim, cBeads, cFx, frostSrc, mask]) { c.width = W; c.height = H; }
+    S.drops.length = 0; S.pending.length = 0; S.fxDirty = true;
     if (old) {
       xMask.drawImage(old, 0, 0, W, H);
       S.maskBox = { x0: 0, y0: 0, x1: W, y1: H };
+      const kx = W / oldW, ky = H / oldH;
+      for (const b of S.beads) { b.x *= kx; b.y *= ky; }
     } else {
       S.maskBox = null;
+      S.beads.length = 0;
     }
+    S.beadsDirty = true;
   }
 
   /* ---------------- building the glass ---------------- */
@@ -211,7 +338,7 @@
     const LF = lum(fr, fg, fb);
     const dens = S.density;
     let lumSum = 0;
-    seed = 987654321;
+    seed = (R() * 4294967296) >>> 0;
 
     for (let y = 0; y < H; y++) {
       const yN = y / H;
@@ -252,7 +379,7 @@
     }
     xClear.putImageData(clearImg, 0, 0);
     xFrostSrc.putImageData(frostImg, 0, 0);
-    addDew();
+    addCondensation();
 
     S.globalLum = lumSum / (W * H);
     // brighter photo → darker wet rim, so letters always keep an outline
@@ -261,24 +388,66 @@
     markDirty(0, 0, W, H);
   }
 
-  // tiny condensation beads scattered over the frost
-  function addDew() {
+  /* Condensation on the frost: a fine mist of specks, a field of small
+   * lens drops of every size (log-normal, never overlapping), and a few
+   * big merged blobs that gather toward the bottom of the pane. */
+  function addCondensation() {
     const { W, H, dpr } = S;
     const x = xFrostSrc;
-    const count = Math.round((W * H) / (2600 * dpr));
-    for (let k = 0; k < count; k++) {
-      const px = rnd() * W, py = rnd() * H;
-      const big = rnd() < 0.06 + 0.1 * (py / H);
-      const r = (big ? 1.4 + rnd() * 2.2 : 0.5 + rnd() * 0.9) * dpr;
-      x.fillStyle = 'rgba(20,28,38,0.10)';
-      x.beginPath(); x.arc(px, py + r * 0.35, r, 0, 6.2832); x.fill();
-      x.fillStyle = 'rgba(255,255,255,0.20)';
-      x.beginPath(); x.arc(px, py, r * 0.8, 0, 6.2832); x.fill();
-      if (big) {
-        x.fillStyle = 'rgba(255,255,255,0.55)';
-        x.beginPath(); x.arc(px - r * 0.3, py - r * 0.35, r * 0.28, 0, 6.2832); x.fill();
-      }
+    const area = (W * H) / (dpr * dpr);
+
+    // fine mist
+    const mist = Math.round(area / 85);
+    for (let k = 0; k < mist; k++) {
+      const px = R() * W, py = R() * H, r = (0.3 + R() * R() * 0.9) * dpr;
+      x.fillStyle = `rgba(10,18,28,${(0.05 + R() * 0.07).toFixed(3)})`;
+      x.beginPath(); x.arc(px, py + r * 0.4, r, 0, TAU); x.fill();
+      x.fillStyle = `rgba(255,255,255,${(0.1 + R() * 0.16).toFixed(3)})`;
+      x.beginPath(); x.arc(px - r * 0.2, py - r * 0.2, r * 0.75, 0, TAU); x.fill();
     }
+
+    // spatial hash so drops never overlap (touching drops would merge)
+    const cell = 16 * dpr, gw = Math.ceil(W / cell) + 1;
+    const grid = new Map();
+    const placed = [];
+    const fits = (px, py, r) => {
+      const cx = Math.floor(px / cell), cy = Math.floor(py / cell), span = Math.ceil((r + 13 * dpr) / cell);
+      for (let j = cy - span; j <= cy + span; j++) for (let i = cx - span; i <= cx + span; i++) {
+        const list = grid.get(j * gw + i);
+        if (!list) continue;
+        for (const o of list) { const dx = o.x - px, dy = o.y - py, m = o.r + r + 1.2 * dpr; if (dx * dx + dy * dy < m * m) return false; }
+      }
+      return true;
+    };
+    const add = (d) => {
+      const key = Math.floor(d.y / cell) * gw + Math.floor(d.x / cell);
+      if (!grid.has(key)) grid.set(key, []);
+      grid.get(key).push(d);
+      placed.push(d);
+    };
+
+    S.bigDew = [];
+    // big merged blobs — more of them low on the pane
+    const nBig = Math.round(area / 32000);
+    for (let k = 0, tries = 0; k < nBig && tries < nBig * 30; tries++) {
+      const py = R() * H;
+      if (R() > 0.15 + 0.85 * Math.pow(py / H, 1.4)) continue;
+      const px = R() * W, r = clamp(logn(6, 0.3), 4, 12) * dpr;
+      if (!fits(px, py, r)) continue;
+      const n = 7 + ((R() * 4) | 0), pts = [];
+      for (let i = 0; i < n; i++) pts.push(0.86 + R() * 0.22);
+      const d = { x: px, y: py, r, sx: 0.92 + R() * 0.16, sy: 0.95 + R() * 0.16, rot: R() * TAU, pts };
+      add(d); S.bigDew.push(d); k++;
+    }
+    // small & medium drops, every size in between
+    const nMed = Math.round(area / 1000);
+    for (let k = 0, tries = 0; k < nMed && tries < nMed * 6; tries++) {
+      const px = R() * W, py = R() * H, r = clamp(logn(1.35, 0.6), 0.7, 5.5) * dpr;
+      if (!fits(px, py, r)) continue;
+      add({ x: px, y: py, r, sx: 0.9 + R() * 0.18, sy: 0.92 + R() * 0.18, rot: R() * TAU });
+      k++;
+    }
+    for (const d of placed) drawDrop(x, d, 0.92);
   }
 
   /* ---------------- rendering ---------------- */
@@ -294,6 +463,11 @@
   }
 
   function render() {
+    if (S.beadsDirty) {
+      S.beadsDirty = false;
+      xBeads.clearRect(0, 0, S.W, S.H);
+      for (const b of S.beads) drawDrop(xBeads, b, b.a);
+    }
     const d = S.dirty;
     if (!d) return;
     S.dirty = null;
@@ -339,36 +513,82 @@
 
   function pt(e) {
     const r = glass.getBoundingClientRect();
-    return { x: (e.clientX - r.left) * (S.W / r.width), y: (e.clientY - r.top) * (S.H / r.height) };
+    return { x: (e.clientX - r.left) * (S.W / r.width), y: (e.clientY - r.top) * (S.H / r.height), t: e.timeStamp };
   }
 
-  function inkSegment(a, b) {
-    const w = brushW();
-    xMask.save();
-    xMask.fillStyle = xMask.strokeStyle = '#fff';
-    xMask.shadowColor = '#fff';
-    xMask.shadowBlur = w * 0.16;
-    xMask.lineCap = 'round';
-    xMask.lineJoin = 'round';
-    xMask.lineWidth = w;
-    if (a.x === b.x && a.y === b.y) {
-      xMask.beginPath(); xMask.arc(a.x, a.y, w / 2, 0, 6.2832); xMask.fill();
-    } else {
-      xMask.beginPath(); xMask.moveTo(a.x, a.y); xMask.lineTo(b.x, b.y); xMask.stroke();
+  /* Line width follows how you touch the glass:
+   *  - stylus / force-touch screens: real pressure
+   *  - touch screens that report the finger's contact size: a flatter,
+   *    harder press is a wider finger
+   *  - everything (mouse too): a quick swipe thins out, a slow press widens */
+  function targetWidth(e, p) {
+    const base = brushW();
+    if (!S.pressure) return base;
+    let f = 1;
+    const pr = e.pressure;
+    if (e.pointerType === 'pen' || (e.pointerType === 'touch' && pr > 0.01 && pr < 0.99 && Math.abs(pr - 0.5) > 0.002)) {
+      f = 0.4 + 1.2 * pr;
+    } else if (e.pointerType === 'touch' && e.width > 3) {
+      f = clamp(((e.width + e.height) / 2) / 26, 0.65, 1.6);
     }
+    if (S.last && p.t > S.last.t) {
+      const v = Math.hypot(p.x - S.last.x, p.y - S.last.y) / S.dpr / (p.t - S.last.t); // css px / ms
+      S.vel = S.vel * 0.8 + Math.min(v, 6) * 0.2;
+    }
+    f *= clamp(1.2 - S.vel * 0.24, 0.6, 1.2);
+    return base * f;
+  }
+
+  function addBead(b) {
+    b.a = b.a == null ? 1 : b.a;
+    S.beads.push(b);
+    if (S.beads.length > 650) S.beads.splice(0, S.beads.length - 650);
+    S.beadsDirty = true;
+  }
+
+  function inkSegment(a, b, wa, wb) {
+    const ra = wa / 2, rb = wb / 2;
+    xMask.save();
+    xMask.fillStyle = '#fff';
+    xMask.shadowColor = '#fff';
+    xMask.shadowBlur = Math.max(ra, rb) * 0.32;
+    xMask.beginPath();
+    const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy);
+    if (len > 0.5) {
+      // a quad between two circles of different size = tapered segment
+      const nx = -dy / len, ny = dx / len;
+      xMask.moveTo(a.x + nx * ra, a.y + ny * ra);
+      xMask.lineTo(b.x + nx * rb, b.y + ny * rb);
+      xMask.lineTo(b.x - nx * rb, b.y - ny * rb);
+      xMask.lineTo(a.x - nx * ra, a.y - ny * ra);
+      xMask.closePath();
+      xMask.fill();
+      xMask.beginPath();
+    }
+    xMask.arc(b.x, b.y, rb, 0, TAU);
+    xMask.fill();
     xMask.restore();
-    const m = w;
+
+    const m = Math.max(wa, wb);
     const x0 = Math.min(a.x, b.x) - m, y0 = Math.min(a.y, b.y) - m;
     const x1 = Math.max(a.x, b.x) + m, y1 = Math.max(a.y, b.y) + m;
     markDirty(x0, y0, x1, y1);
     growMaskBox(x0, y0, x1, y1);
     S.lastInk = performance.now();
+    S.strokePts.push({ x: b.x, y: b.y, w: wb });
 
-    // water gathers as you wipe; now and then a drop breaks loose
-    S.travel += Math.hypot(b.x - a.x, b.y - a.y);
-    if (S.drips && S.travel > 120 * S.dpr) {
-      S.travel = 0;
-      if (rnd() < 0.42 && S.droplets.length < 28) spawnDrop(b.x + (rnd() - 0.5) * w * 0.3, b.y + w * 0.35, w);
+    // the finger pushes water to the edges of the line and leaves beads
+    S.beadAcc += len;
+    const dpr = S.dpr;
+    while (S.beadAcc > 0) {
+      S.beadAcc -= (5 + R() * 16) * dpr;
+      const t = R(), side = R() < 0.5 ? -1 : 1;
+      const px = a.x + dx * t, py = a.y + dy * t;
+      const nx = len > 0.5 ? -dy / len : 0, ny = len > 0.5 ? dx / len : 1;
+      const edge = R() < 0.82;
+      const off = edge ? (ra + (rb - ra) * t) * (0.62 + R() * 0.42) : (ra + (rb - ra) * t) * R() * 0.5;
+      const br = clamp(logn(edge ? 1.1 : 0.7, 0.5), 0.45, 3.4) * dpr;
+      addBead({ x: px + nx * off * side, y: py + ny * off * side, r: br, sx: 0.88 + R() * 0.2, sy: 0.92 + R() * 0.2, rot: R() * TAU });
     }
   }
 
@@ -378,8 +598,14 @@
     closeSheet();
     try { glass.setPointerCapture(e.pointerId); } catch { /* noop */ }
     S.drawing = true;
-    S.last = pt(e);
-    inkSegment(S.last, S.last);
+    S.vel = 0;
+    S.strokePts = [];
+    S.beadAcc = -R() * 10 * S.dpr;
+    const p = pt(e);
+    S.last = null;
+    S.curW = targetWidth(e, p) * (S.pressure ? 1.08 : 1); // touching down spreads a touch wider
+    S.last = p;
+    inkSegment(p, p, S.curW, S.curW);
     if (!S.wrote) { S.wrote = true; $('subtitle').classList.add('gone'); }
   }
   function onMove(e) {
@@ -389,7 +615,11 @@
     const list = evs.length ? evs : [e];
     for (const ev of list) {
       const p = pt(ev);
-      inkSegment(S.last, p);
+      if (Math.hypot(p.x - S.last.x, p.y - S.last.y) < 0.6 * S.dpr) continue;
+      const tw = targetWidth(ev, p);
+      const w0 = S.curW;
+      S.curW += (tw - S.curW) * 0.3;
+      inkSegment(S.last, p, w0, S.curW);
       S.last = p;
     }
   }
@@ -397,6 +627,8 @@
     if (!S.drawing) return;
     S.drawing = false;
     S.last = null;
+    scheduleDrips(S.strokePts);
+    S.strokePts = [];
   }
 
   glass.addEventListener('pointerdown', onDown);
@@ -406,69 +638,159 @@
   glass.addEventListener('lostpointercapture', onUp);
   glass.addEventListener('contextmenu', (e) => e.preventDefault());
 
-  /* ---------------- droplets ---------------- */
-  function spawnDrop(x, y, w) {
-    S.droplets.push({
-      x, y, x0: x,
-      r: w * (0.14 + rnd() * 0.12),
-      vy: 0,
-      wait: 0.3 + rnd() * 2.2,
-      travel: 0,
-      max: S.H * (0.06 + rnd() * 0.4),
-      phase: rnd() * 6.28,
+  /* ---------------- running drops ----------------
+   * Water collects at the lowest points of a fresh line. After a while a bead
+   * there swells, breaks loose and runs: stick–slip motion, a wandering
+   * path, a clear channel behind it that breaks into tiny beads, growing as
+   * it sweeps up condensation, shrinking as it wets the glass, and finally
+   * coming to rest as a round bead. */
+  const rCrit = () => 2.5 * S.dpr;
+
+  function scheduleDrips(pts) {
+    if (!S.drips || pts.length < 1) return;
+    const cands = [];
+    const win = 8;
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      let low = true;
+      for (let j = Math.max(0, i - win); j <= Math.min(pts.length - 1, i + win); j++) if (pts[j].y > p.y) { low = false; break; }
+      if (low && !cands.some((c) => Math.hypot(c.x - p.x, c.y - p.y) < p.w * 2)) cands.push(p);
+    }
+    for (let i = cands.length - 1; i > 0; i--) { const j = (R() * (i + 1)) | 0; [cands[i], cands[j]] = [cands[j], cands[i]]; }
+    const odds = [0.45, 0.18, 0.06];
+    const now = performance.now();
+    cands.slice(0, 3).forEach((p, i) => {
+      if (R() > odds[i]) return;
+      S.pending.push({
+        x: p.x + (R() - 0.5) * p.w * 0.3,
+        y: p.y + p.w * (0.36 + R() * 0.08),
+        r: Math.max(rCrit() * 1.35, p.w * (0.19 + R() * 0.1)),
+        at: now + 700 + R() * R() * 7000,
+      });
     });
   }
 
-  function updateDrops(dt) {
-    const drops = S.droplets;
-    if (!drops.length && !S.fxDirty) return;
-    const { dpr, H } = S;
-    xFx.clearRect(0, 0, S.W, S.H);
-    S.fxDirty = drops.length > 0;
-
-    xMask.save();
-    xMask.fillStyle = '#fff';
-    for (let i = drops.length - 1; i >= 0; i--) {
-      const d = drops[i];
-      if (d.wait > 0) {
-        d.wait -= dt;
-      } else {
-        d.vy = Math.min(d.vy + 900 * dpr * dt, 260 * dpr * (d.r / (8 * dpr)));
-        const dy = d.vy * dt;
-        d.y += dy;
-        d.travel += dy;
-        d.x = d.x0 + Math.sin(d.phase + d.travel * 0.035 / dpr) * d.r * 0.25;
-        d.r -= dy * 0.012;                         // leaves water behind as it goes
-        if (rnd() < dt * 0.9) { d.wait = 0.15 + rnd() * 0.9; d.vy = 0; }   // sticks for a moment
-        // the trail clears the frost
-        xMask.beginPath(); xMask.arc(d.x, d.y - d.r * 0.2, Math.max(0.6 * dpr, d.r * 0.62), 0, 6.2832); xMask.fill();
-        markDirty(d.x - d.r * 2, d.y - d.r * 2 - dy, d.x + d.r * 2, d.y + d.r * 2);
-        growMaskBox(d.x - d.r * 2, d.y - d.r * 2 - dy, d.x + d.r * 2, d.y + d.r * 2);
-      }
-      if (d.r < 1.1 * dpr || d.travel > d.max || d.y > H + 20) { drops.splice(i, 1); continue; }
-      drawDrop(d);
-    }
-    xMask.restore();
-    if (drops.length) S.lastInk = Math.max(S.lastInk, performance.now() - 2000);
+  function startDrop(x, y, r, swell) {
+    if (S.drops.length >= 10) return;
+    S.drops.push({
+      x, y, r,
+      swell: swell ? 0 : 1, swellT: 0.6 + R() * 1.4,
+      v: 0, dir: (R() - 0.5) * 0.3,
+      stuck: swell ? 0 : 0.3 + R() * 0.6,
+      loss: 0.018 * (0.6 + R() * 0.8),
+      gain: 0.008 * (0.5 + R() * 0.7),
+      beadAt: (8 + R() * 30) * S.dpr,
+      tail: 0, sx: 1, sy: 1,
+    });
   }
 
-  function drawDrop(d) {
-    const x = xFx, r = d.r;
-    const stretch = 1 + Math.min(0.45, d.vy / (900 * S.dpr));
-    x.save();
-    x.translate(d.x, d.y);
-    x.scale(1 / Math.sqrt(stretch), stretch);
-    const g = x.createRadialGradient(0, r * 0.25, r * 0.1, 0, 0, r);
-    g.addColorStop(0, 'rgba(255,255,255,0.10)');
-    g.addColorStop(0.7, 'rgba(255,255,255,0.04)');
-    g.addColorStop(1, 'rgba(8,14,22,0.42)');
-    x.fillStyle = g;
-    x.beginPath(); x.arc(0, 0, r, 0, 6.2832); x.fill();
-    x.fillStyle = 'rgba(255,255,255,0.75)';
-    x.beginPath(); x.arc(-r * 0.32, -r * 0.38, r * 0.22, 0, 6.2832); x.fill();
-    x.fillStyle = 'rgba(255,255,255,0.18)';
-    x.beginPath(); x.ellipse(0, r * 0.55, r * 0.55, r * 0.22, 0, 0, 6.2832); x.fill();
-    x.restore();
+  function maskAlphaAt(x, y) {
+    if (x < 0 || y < 0 || x >= S.W || y >= S.H) return 0;
+    return xMask.getImageData(x | 0, y | 0, 1, 1).data[3];
+  }
+
+  function updateDrops(dt, now) {
+    // drops waiting to break loose
+    for (let i = S.pending.length - 1; i >= 0; i--) {
+      const p = S.pending[i];
+      if (now >= p.at) { S.pending.splice(i, 1); startDrop(p.x, p.y, p.r, true); }
+    }
+    // now and then, a heavy condensation drop rolls on its own
+    if (S.bigDew.length && R() < dt / 28) {
+      const k = (R() * S.bigDew.length) | 0, d = S.bigDew[k];
+      S.bigDew.splice(k, 1);
+      if (d.y < S.H * 0.92) startDrop(d.x, d.y, d.r * 1.15, false);
+    }
+
+    const drops = S.drops;
+    if (!drops.length && !S.fxDirty) return;
+    xFx.clearRect(0, 0, S.W, S.H);
+    S.fxDirty = drops.length > 0;
+    const { dpr, H } = S, rc = rCrit();
+
+    for (let i = drops.length - 1; i >= 0; i--) {
+      const d = drops[i];
+
+      if (d.swell < 1) {
+        // the bead fattens before it lets go
+        d.swell = Math.min(1, d.swell + dt / d.swellT);
+        const e = 1 - Math.pow(1 - d.swell, 3);
+        drawDrop(xFx, { x: d.x, y: d.y, r: d.r * (0.35 + 0.65 * e), sy: 1 + 0.08 * e });
+        continue;
+      }
+
+      const drive = Math.max(0, d.r / rc - 1);
+      if (d.stuck > 0) {
+        d.stuck -= dt;
+        d.v *= Math.max(0, 1 - dt * 14);
+      } else {
+        const vT = Math.min(320 * dpr, 70 * dpr * Math.pow(drive, 1.25));
+        d.v += (vT - d.v) * Math.min(1, dt * 3.5);
+        // stick–slip: small drops snag on the glass far more often
+        if (R() < dt * (0.5 + 3 / (1 + drive * 2.5))) d.stuck = (0.05 + R() * 0.55) / (1 + drive);
+      }
+      // a wandering path: direction drifts at random, pulled back toward straight down
+      d.dir += (R() - 0.5) * dt * 5;
+      d.dir *= 1 - dt * 0.9;
+      d.dir = clamp(d.dir, -0.5, 0.5);
+
+      const dy = d.v * dt, dx = dy * d.dir, dist = Math.hypot(dx, dy);
+      if (dist > 0.01) {
+        const ox = d.x, oy = d.y;
+        d.x += dx; d.y += dy;
+        // the clear channel it leaves behind (a little narrower than the drop)
+        const tw = d.r * (0.7 + R() * 0.3);
+        xMask.save();
+        xMask.strokeStyle = '#fff';
+        xMask.lineCap = 'round';
+        xMask.lineWidth = tw;
+        xMask.shadowColor = '#fff';
+        xMask.shadowBlur = tw * 0.2;
+        xMask.beginPath(); xMask.moveTo(ox, oy - d.r * 0.2); xMask.lineTo(d.x, d.y - d.r * 0.2); xMask.stroke();
+        xMask.restore();
+        const m = d.r * 2.5;
+        markDirty(Math.min(ox, d.x) - m, oy - m, Math.max(ox, d.x) + m, d.y + m);
+        growMaskBox(Math.min(ox, d.x) - m, oy - m, Math.max(ox, d.x) + m, d.y + m);
+        S.lastInk = Math.max(S.lastInk, now - 1500);
+
+        // sweeps up condensation over frost, wets the glass as it goes
+        const fog = 1 - maskAlphaAt(d.x, d.y + d.r * 1.2) / 255;
+        d.r += dist * (d.gain * fog - d.loss);
+        d.r = Math.min(d.r, 10 * dpr);
+
+        // the channel breaks up into tiny beads
+        d.beadAt -= dist;
+        if (d.beadAt <= 0) {
+          d.beadAt = (6 + R() * 34) * dpr;
+          const br = clamp(d.r * (0.16 + R() * 0.22), 0.5 * dpr, 2.6 * dpr);
+          addBead({ x: d.x + (R() - 0.5) * d.r * 0.6, y: d.y - d.r * (1.3 + R() * 0.6), r: br, sx: 0.9 + R() * 0.2, sy: 0.95 + R() * 0.2 });
+          d.r = Math.cbrt(Math.max(0, d.r ** 3 - br ** 3));
+        }
+        // runs into resting beads and swallows them
+        for (let k = S.beads.length - 1; k >= 0; k--) {
+          const b = S.beads[k];
+          if (b.y < d.y - d.r * 0.2) continue;
+          const ddx = b.x - d.x, ddy = b.y - d.y;
+          if (ddx * ddx + ddy * ddy < (d.r + b.r * 0.6) ** 2) {
+            d.r = Math.min(10 * dpr, Math.cbrt(d.r ** 3 + b.r ** 3 * b.a));
+            S.beads.splice(k, 1);
+            S.beadsDirty = true;
+          }
+        }
+      }
+
+      // shape: moving drops pull into a teardrop, resting ones round up
+      const tT = d.stuck > 0 ? 0 : Math.min(d.r * 1.8, (d.v / (60 * dpr)) * d.r * 0.9);
+      d.tail += (tT - d.tail) * Math.min(1, dt * 10);
+      d.sx = 1 - Math.min(0.12, d.tail / (d.r * 12));
+
+      if (d.r < rc * 0.92 || d.y > H + d.r * 3) {
+        drops.splice(i, 1);
+        if (d.y < H) addBead({ x: d.x, y: d.y, r: Math.max(d.r, 1.6 * dpr), sx: 1, sy: 1.06 });
+        continue;
+      }
+      drawDrop(xFx, d);
+    }
   }
 
   /* ---------------- fogging back over ---------------- */
@@ -488,13 +810,18 @@
     }
     xMask.putImageData(img, x, y);
     markDirty(x, y, x + w, y + h);
-    if (!any) S.maskBox = null;
+    // beads evaporate at the same pace
+    const da = step / 255;
+    for (let k = S.beads.length - 1; k >= 0; k--) { const b = S.beads[k]; b.a -= da; if (b.a <= 0) S.beads.splice(k, 1); }
+    S.beadsDirty = true;
+    if (!any) { S.maskBox = null; S.beads.length = 0; }
   }
 
   function breathe() {
-    if (!S.maskBox && !S.droplets.length) { toast('후— 창문이 뿌옇게 흐려졌어요'); return; }
+    if (!S.maskBox && !S.drops.length && !S.beads.length) { toast('후— 창문이 뿌옇게 흐려졌어요'); return; }
     S.breath = 1;
-    S.droplets.length = 0;
+    S.drops.length = 0;
+    S.pending.length = 0;
     S.fxDirty = true;
     toast('후—');
   }
@@ -505,8 +832,10 @@
     const dt = Math.min(0.05, (now - prev) / 1000);
     prev = now;
 
-    if (S.drips) updateDrops(dt);
-    else if (S.droplets.length || S.fxDirty) { S.droplets.length = 0; xFx.clearRect(0, 0, S.W, S.H); S.fxDirty = false; }
+    if (S.drips) updateDrops(dt, now);
+    else if (S.drops.length || S.pending.length || S.fxDirty) {
+      S.drops.length = 0; S.pending.length = 0; xFx.clearRect(0, 0, S.W, S.H); S.fxDirty = false;
+    }
 
     if (S.breath > 0) {
       fadeMask(26);
@@ -536,7 +865,6 @@
     sky.addColorStop(1, '#0f1013');
     x.fillStyle = sky; x.fillRect(0, 0, w, h);
 
-    // far skyline
     for (let i = 0; i < 46; i++) {
       const bw = 30 + rnd() * 90, bh = 60 + rnd() * 260, bx = rnd() * w, by = h * 0.69 - bh;
       x.fillStyle = `rgb(${14 + rnd() * 10},${18 + rnd() * 10},${28 + rnd() * 12})`;
@@ -547,7 +875,6 @@
         x.fillRect(bx + 4 + rnd() * (bw - 10), by + 6 + k * 14, 3, 4);
       }
     }
-    // wet road
     const road = x.createLinearGradient(0, h * 0.7, 0, h);
     road.addColorStop(0, '#191a1f'); road.addColorStop(1, '#0c0d10');
     x.fillStyle = road; x.fillRect(0, h * 0.7, w, h * 0.3);
@@ -559,15 +886,13 @@
       g.addColorStop(0.75, `rgba(${col},${a * 0.8})`);
       g.addColorStop(1, `rgba(${col},0)`);
       x.fillStyle = g;
-      x.beginPath(); x.arc(bx, by, r, 0, 6.2832); x.fill();
+      x.beginPath(); x.arc(bx, by, r, 0, TAU); x.fill();
     };
-    // street lamps receding to the vanishing point
     for (let i = 0; i < 14; i++) {
       const t = i / 13, px = w * (0.04 + 0.5 * Math.pow(t, 0.7)), py = h * (0.35 + 0.3 * t);
       const r = 70 * (1 - t * 0.8);
       bokeh(px, py, r, '255,178,96', 0.55);
       bokeh(w - px * 0.7, py + 10, r * 0.8, '255,204,140', 0.4);
-      // reflections on the wet road
       const rg = x.createLinearGradient(0, h * 0.72, 0, h);
       rg.addColorStop(0, 'rgba(255,170,90,0.18)'); rg.addColorStop(1, 'rgba(255,170,90,0)');
       x.fillStyle = rg; x.fillRect(px - r * 0.12, h * 0.72, r * 0.24, h * 0.28);
@@ -586,25 +911,20 @@
     const sky = x.createLinearGradient(0, 0, 0, h);
     sky.addColorStop(0, '#e9edf1'); sky.addColorStop(0.55, '#f6f7f8'); sky.addColorStop(1, '#fdfdfd');
     x.fillStyle = sky; x.fillRect(0, 0, w, h);
-    // distant hills
     x.fillStyle = '#dde3e9';
     x.beginPath(); x.moveTo(0, h * 0.58);
     for (let i = 0; i <= 16; i++) x.lineTo((w * i) / 16, h * (0.52 + Math.sin(i * 1.3) * 0.025 + rnd() * 0.02));
     x.lineTo(w, h); x.lineTo(0, h); x.fill();
-    // tree line
     for (let i = 0; i < 90; i++) {
       const tx = rnd() * w, th = 40 + rnd() * 90, ty = h * 0.6;
       x.fillStyle = `rgba(${150 + rnd() * 30},${160 + rnd() * 30},${172 + rnd() * 30},0.8)`;
       x.beginPath(); x.moveTo(tx, ty - th); x.lineTo(tx - th * 0.25, ty); x.lineTo(tx + th * 0.25, ty); x.fill();
     }
-    // snowy field
     x.fillStyle = '#fbfbfc'; x.fillRect(0, h * 0.6, w, h * 0.4);
-    // a small house
     x.fillStyle = '#c9b2a6'; x.fillRect(w * 0.62, h * 0.53, 120, 70);
     x.fillStyle = '#f4f4f5';
     x.beginPath(); x.moveTo(w * 0.62 - 14, h * 0.535); x.lineTo(w * 0.62 + 60, h * 0.47); x.lineTo(w * 0.62 + 134, h * 0.535); x.fill();
     x.fillStyle = '#e8c27a'; x.fillRect(w * 0.62 + 20, h * 0.56, 18, 18);
-    // bare trees
     x.strokeStyle = '#8c949d'; x.lineCap = 'round';
     for (let i = 0; i < 5; i++) {
       const bx = w * (0.08 + i * 0.11 + rnd() * 0.04), by = h * (0.72 + rnd() * 0.08);
@@ -616,10 +936,9 @@
         x.beginPath(); x.moveTo(bx, yy); x.lineTo(bx + dir * (20 + rnd() * 30), yy - 20 - rnd() * 20); x.stroke();
       }
     }
-    // falling snow
     for (let i = 0; i < 260; i++) {
       x.fillStyle = `rgba(255,255,255,${0.6 + rnd() * 0.4})`;
-      x.beginPath(); x.arc(rnd() * w, rnd() * h, 1 + rnd() * 3.5, 0, 6.2832); x.fill();
+      x.beginPath(); x.arc(rnd() * w, rnd() * h, 1 + rnd() * 3.5, 0, TAU); x.fill();
     }
     return c;
   }
@@ -630,11 +949,8 @@
     cFrost.classList.remove('on');
     layout();
     sizeCanvases(false);
-    S.droplets.length = 0;
-    S.fxDirty = true;
     buildGlass();
     render();
-    // let the pane fog over
     requestAnimationFrame(() => requestAnimationFrame(() => cFrost.classList.add('on')));
     if (announce) {
       if (S.globalLum > 0.68) toast('밝은 풍경이라, 닦인 자리를 조금 더 짙게 보여드릴게요', 3400);
@@ -656,7 +972,6 @@
   $('btnPhoto').addEventListener('click', () => $('file').click());
   $('file').addEventListener('change', (e) => { loadFile(e.target.files[0]); e.target.value = ''; });
 
-  // drag & drop / paste
   ['dragenter', 'dragover'].forEach((t) => win.addEventListener(t, (e) => { e.preventDefault(); win.classList.add('dragging'); }));
   ['dragleave', 'drop'].forEach((t) => win.addEventListener(t, (e) => { e.preventDefault(); if (t === 'dragleave' && win.contains(e.relatedTarget)) return; win.classList.remove('dragging'); }));
   win.addEventListener('drop', (e) => loadFile(e.dataTransfer && e.dataTransfer.files[0]));
@@ -669,14 +984,12 @@
   $('btnSave').addEventListener('click', () => {
     if (!S.img) return;
     const out = mk(S.W, S.H), x = out.getContext('2d');
-    x.drawImage(cClear, 0, 0);
-    x.drawImage(cFrost, 0, 0);
-    x.drawImage(cRim, 0, 0);
-    x.drawImage(cFx, 0, 0);
+    for (const c of [cClear, cFrost, cRim, cBeads, cFx]) x.drawImage(c, 0, 0);
     out.toBlob(async (blob) => {
       if (!blob) { toast('저장하지 못했어요'); return; }
       const d = new Date();
-      const name = `seorichang-${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}-${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}.png`;
+      const p2 = (n) => String(n).padStart(2, '0');
+      const name = `seorichang-${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}.png`;
       const file = new File([blob], name, { type: 'image/png' });
       const touch = matchMedia('(pointer: coarse)').matches;
       if (touch && navigator.canShare && navigator.canShare({ files: [file] })) {
@@ -705,14 +1018,16 @@
   document.addEventListener('pointerdown', (e) => { if (!sheet.contains(e.target) && !btnSet.contains(e.target)) closeSheet(); });
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSheet(); });
 
-  const iBrush = $('brush'), iDens = $('density'), iRefog = $('refog'), iDrips = $('drips');
-  iBrush.value = S.brush; iDens.value = Math.round(S.density * 100); iRefog.checked = S.refog; iDrips.checked = S.drips;
+  const iBrush = $('brush'), iDens = $('density'), iPress = $('pressure'), iRefog = $('refog'), iDrips = $('drips');
+  iBrush.value = S.brush; iDens.value = Math.round(S.density * 100);
+  iPress.checked = S.pressure; iRefog.checked = S.refog; iDrips.checked = S.drips;
   iBrush.addEventListener('input', () => { S.brush = +iBrush.value; store.set('brush', S.brush); });
   let densT;
   iDens.addEventListener('input', () => {
     S.density = +iDens.value / 100; store.set('density', S.density);
     clearTimeout(densT); densT = setTimeout(() => { buildGlass(); }, 120);
   });
+  iPress.addEventListener('change', () => { S.pressure = iPress.checked; store.set('pressure', S.pressure); });
   iRefog.addEventListener('change', () => { S.refog = iRefog.checked; store.set('refog', S.refog); });
   iDrips.addEventListener('change', () => { S.drips = iDrips.checked; store.set('drips', S.drips); });
   document.querySelectorAll('.chip').forEach((b) => b.addEventListener('click', () => {

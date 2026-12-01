@@ -30,6 +30,7 @@
         <canvas id="clear" aria-hidden="true"></canvas>
         <canvas id="frost" aria-hidden="true"></canvas>
         <canvas id="rim" aria-hidden="true"></canvas>
+        <canvas id="beads" aria-hidden="true"></canvas>
         <canvas id="fx" aria-hidden="true"></canvas>
         <div class="sheen" aria-hidden="true"></div>
         <div class="drop-hint" id="dropHint">여기에 사진을 놓아주세요</div>
@@ -64,6 +65,11 @@
         <label class="row">
           <span>서리 농도</span>
           <input type="range" id="density" min="40" max="160" value="100" />
+        </label>
+        <label class="row toggle">
+          <span>누르는 힘·속도로 굵기 바꾸기</span>
+          <input type="checkbox" id="pressure" checked />
+          <i aria-hidden="true"></i>
         </label>
         <label class="row toggle">
           <span>천천히 다시 흐려지기</span>

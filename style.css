@@ -105,7 +105,7 @@ body {
 }
 #frost { opacity: 0; transition: opacity 2.4s ease; }
 #frost.on { opacity: 1; }
-#rim, #fx { pointer-events: none; }
+#rim, #beads, #fx { pointer-events: none; }
 
 /* soft reflection on the glass + inner gasket shadow */
 .sheen {

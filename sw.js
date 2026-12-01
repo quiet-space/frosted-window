@@ -1,5 +1,5 @@
 // 서리창 service worker: offline app shell + cached fonts.
-const VERSION = 'seori-v1';
+const VERSION = 'seori-v2';
 const SHELL = [
   './', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
   'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png',
